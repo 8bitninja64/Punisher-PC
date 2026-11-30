@@ -73,6 +73,27 @@ Each phase is committed only when verified on both platforms.
 
 ## Progress
 
+**Phase D, CI, 2026-11-30: green on GitHub.** `.github/workflows/build.yml`, after Tenchu Z's.
+- **Windows (windows-2022, about 10 min):**
+  - `scripts/build_runtime.py` builds the disc-free runtime: pinned dependencies, patch
+    stacks, the host in `--runtime-only` mode, the module-mode runtime and its receipt, SDL2,
+    and GP-JIT with the runner's MSYS2 gcc;
+  - then ctest runs serially, then the launcher tests, then `package_release.py`.
+- **Linux (ubuntu-24.04, about 17 min uncached):** `build_runtime.py --sources-only`, the
+  Ubuntu 22.04 container build (the SDL2, vkd3d and DXVK builds are cached), then
+  `package_release_linux.py`.
+- **Releases:** a `v*` tag publishes both packages as a GitHub release. `PUNISHER_VERSION`
+  (the tag, else `dev`) is stamped into each package's PACKAGED.json.
+- **First run:** the job was green, but 2 of 107 tests had failed unnoticed, because a
+  multi-line pwsh step only fails on its last command. The failures were irq_progress
+  (50 ms latency bounds) and alias_cpu_access (30 s timeout), under `-j 4` beside the
+  software-rendered renderer tests. Now every command's exit code is checked and ctest runs
+  serially. Second run: 107/107, 45 launcher tests OK, both packages built.
+- **Disc-free builds:** the Windows CMake also builds the runtime alone when there is no
+  generated code. `prepare_native_probe.py --runtime-only` needs no XBE: the module carries
+  the XBE's hash, and the runtime checks it. A fresh clone with no disc and no tools passed
+  all 107 tests locally.
+
 **Phase C, release packages, 2026-11-30: built and tested on both platforms.** The packages
 hold no game code or data; the first start builds the game from the player's disc.
 
