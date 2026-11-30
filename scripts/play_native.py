@@ -296,6 +296,7 @@ def uncensor_environment(retail):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='Validate inputs/settings without creating saves or launching')
+    parser.add_argument('--iso', type=Path, help='Your disc image, for the first start (the game module is built from it once)')
     parser.add_argument('--scale', type=int, choices=(1, 2, 3), default=1)
     parser.add_argument('--retail', action='store_true', help='Play the censored retail presentation: black-and-white env kills and retail tables (uncensored is the default)')
     parser.add_argument('--fresh', action='store_true', help='Start a new profile from an empty save directory even when the developer checkpoint fixture exists')
@@ -332,6 +333,11 @@ def main():
     if os.name != 'nt':
         raise RuntimeError('This development launcher currently requires Windows')
     exe = ROOT / 'build/native/RelWithDebInfo/punisher_probe.exe'
+    # First start (module builds): translate and compile the game module from the disc.
+    receipt_path = exe.with_suffix('.exe.build.json')
+    if receipt_path.exists() and json.loads(receipt_path.read_text()).get('game_module'):
+        from first_start import ensure_game_module
+        ensure_game_module(exe.parent / 'punisher_game.dll', args.iso, check_only=args.check)
     if digest(ROOT / 'private/extracted/default.xbe') != EXPECTED_XBE:
         raise ValueError('Unsupported or modified XBE')
     exe_hash = digest(exe)
@@ -339,11 +345,18 @@ def main():
     receipt = json.loads(receipt_path.read_text()) if receipt_path.exists() else {}
     if receipt_path.exists() and receipt.get('sha256') != exe_hash:
         raise ValueError('Executable does not match its build receipt')
-    # The translated code as a separate module (PUNISHER_GAME_MODULE builds).
+    # The translated code as a separate module (PUNISHER_GAME_MODULE builds): the one this
+    # build recorded, or one scripts/make_module.py compiled from this disc (its own receipt).
     if receipt.get('game_module'):
         module = exe.parent / receipt['game_module']['file']
-        if not module.is_file() or digest(module) != receipt['game_module']['sha256']:
-            raise ValueError('Game module missing or not the one this build recorded: ' + str(module))
+        module_hash = digest(module) if module.is_file() else None
+        own = module.with_name(module.name + '.build.json')
+        own = json.loads(own.read_text()) if own.is_file() else {}
+        if module_hash is None:
+            raise ValueError('Game module missing: run python scripts/make_module.py --iso YOUR.iso')
+        if module_hash != receipt['game_module']['sha256'] and not (
+                own.get('sha256') == module_hash and own.get('xbe_sha256') == EXPECTED_XBE):
+            raise ValueError('Game module is not the one this build or make_module.py recorded: ' + str(module))
     # One build, one launcher: play from the profile that holds the player's
     # progress (earlier sessions used private/play/raw_candidate_1097 through
     # the archived playable launcher); otherwise the default profile.

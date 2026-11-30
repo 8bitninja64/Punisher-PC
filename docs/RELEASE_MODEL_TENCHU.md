@@ -73,6 +73,33 @@ Each phase is committed only when verified on both platforms.
 
 ## Progress
 
+**Phase B, first-start compile, 2026-11-30: works on both platforms.**
+- `tools/module_split/compile_module.py` compiles the translated code with Zig 0.17.0's clang,
+  in parallel, and links `punisher_game.dll` / `.so`. No Visual Studio, CMake or system
+  compiler is involved; this is Tenchu Z's first-start compiler.
+  - On Windows the Zig DLL uses the UCRT, native TLS and unwind tables, so guest
+    `setjmp`/`longjmp` across the boundary works, and it plays with the MSVC runtime.
+  - Single runs: Chop Shop 12.2 ms and Funeral Home 17.1 ms, 900 frames each, 0 faults.
+  - On Linux the first run hit an OHCI register access that clang folds into an AND
+    instruction. Framework patch `posix-mmio-alu` gives the POSIX MMIO decoder the
+    ALU/TEST/group-1 forms the Windows decoder has. Since then: 0 faults, same scene and
+    score.
+- `scripts/make_module.py --iso` goes from the disc to the module in one step: disc check,
+  pinned generator and patches, extract and verify, translate, Zig compile, the module's own
+  receipt, and the uncensor overlay.
+- Zig comes from `--tools` (default `../_Tools`), else `scripts/fetch_pinned.py` downloads
+  the official 0.17.0 release and checks its SHA-256.
+- First start (`scripts/first_start.py`, used by both launchers): with no module or no
+  extracted disc, the launcher builds them once.
+  - The disc is found from `--iso`, then the remembered path (`private/disc.json`), then the
+    ISO in the project folder, then a file chooser (Windows dialog; Linux zenity/kdialog).
+  - `--check` only reports and never builds.
+  - Launchers accept a module that matches the build receipt, or one `make_module.py` built,
+    which must match its own receipt and the supported XBE.
+- Still needs a developer setup to run: Python with capstone, git for the pinned generator,
+  and the runtime built from source. Removing those for players is phase C (the packaged
+  runtime with embedded Python and a trimmed Zig).
+
 **Default since 2026-11-30.** The game module is the default build on Windows and Linux:
 `PUNISHER_GAME_MODULE` is ON, setup configures it explicitly, and the build receipts record
 `punisher_game.dll` / `.so`. Both launchers refuse a module that differs from the one

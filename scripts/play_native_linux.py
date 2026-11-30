@@ -169,6 +169,7 @@ def exclusive_session(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--check', action='store_true', help='Validate inputs/settings without creating saves or launching')
+    parser.add_argument('--iso', type=Path, help='Your disc image, for the first start (the game module is built from it once)')
     parser.add_argument('--scale', type=int, choices=(1, 2, 3), default=1)
     parser.add_argument('--retail', action='store_true', help='Play the censored retail presentation (uncensored is the default)')
     parser.add_argument('--fresh', action='store_true', help='Start a new profile from an empty save directory')
@@ -200,6 +201,11 @@ def main():
     args = parser.parse_args()
     if not sys.platform.startswith('linux'):
         raise RuntimeError('This launcher is for the native Linux build; use scripts/play_native.py on Windows')
+    # First start (module builds): translate and compile the game module from the disc.
+    early = EXE.with_name(EXE.name + '.build.json')
+    if early.is_file() and json.loads(early.read_text()).get('game_module'):
+        from first_start import ensure_game_module
+        ensure_game_module(EXE.parent / 'punisher_game.so', args.iso, check_only=args.check)
     if digest(ROOT / 'private/extracted/default.xbe') != EXPECTED_XBE:
         raise ValueError('Unsupported or modified XBE')
     if not EXE.is_file():
@@ -209,11 +215,18 @@ def main():
     receipt = json.loads(receipt_path.read_text()) if receipt_path.is_file() else {}
     if receipt and receipt.get('sha256') != exe_hash:
         raise ValueError('Executable does not match its build receipt')
-    # The translated code as a separate module (PUNISHER_GAME_MODULE builds).
+    # The translated code as a separate module (PUNISHER_GAME_MODULE builds): the one this
+    # build recorded, or one scripts/make_module.py compiled from this disc (its own receipt).
     if receipt.get('game_module'):
         module = EXE.parent / receipt['game_module']['file']
-        if not module.is_file() or digest(module) != receipt['game_module']['sha256']:
-            raise ValueError('Game module missing or not the one this build recorded: ' + str(module))
+        module_hash = digest(module) if module.is_file() else None
+        own = module.with_name(module.name + '.build.json')
+        own = json.loads(own.read_text()) if own.is_file() else {}
+        if module_hash is None:
+            raise ValueError('Game module missing: run python3 scripts/make_module.py --iso YOUR.iso')
+        if module_hash != receipt['game_module']['sha256'] and not (
+                own.get('sha256') == module_hash and own.get('xbe_sha256') == EXPECTED_XBE):
+            raise ValueError('Game module is not the one this build or make_module.py recorded: ' + str(module))
     profile = (ROOT / 'private/play').resolve()
     saves = (profile / 'saves').resolve()
     if not profile.is_relative_to((ROOT / 'private').resolve()) or not saves.is_relative_to(profile):

@@ -2,7 +2,8 @@
 
 Used by setup_from_iso.py, so a player needs no hand-prepared tools folder:
   - dsp56300 v0.1.3 (xemu's DSP JIT; GP audio) for Windows or Linux;
-  - SDL2 2.32.10 for Windows (official release; controllers).
+  - SDL2 2.32.10 for Windows (official release; controllers);
+  - Zig 0.17.0 (its clang compiles the game module: tools/module_split/compile_module.py).
 Files land in build/downloads and are reused while their SHA-256 matches.
 A file whose hash differs is deleted and never used.
 
@@ -25,6 +26,12 @@ PINS = {
     'dsp56300-linux': (
         'https://github.com/xemu-project/dsp56300/releases/download/v0.1.3/dsp56300-0.1.3-x86_64-unknown-linux-gnu.tar.gz',
         '04aff4e070913205a7913d8d8a6076f99150c347d21df584b76b436ed5170fc8'),
+    'zig-windows': (
+        'https://ziglang.org/download/0.17.0/zig-x86_64-windows-0.17.0.zip',
+        'b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428'),
+    'zig-linux': (
+        'https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz',
+        '1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026'),
     'sdl2-windows': (
         'https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10-win32-x64.zip',
         '6cf9706eefd0a4a06dc764007934d428afaf029fabdd408a9e646048c91e18fb'),
@@ -73,6 +80,28 @@ def sdl2_windows_dll():
     return dll
 
 
+def zig_executable(tools=None):
+    """Zig 0.17.0: an unpacked copy in the tools folder when there is one, else the
+    pinned official release, downloaded and unpacked into build/downloads."""
+    windows = sys.platform == 'win32'
+    folder = 'zig-x86_64-windows-0.17.0' if windows else 'zig-x86_64-linux-0.17.0'
+    exe = 'zig.exe' if windows else 'zig'
+    for base in ([Path(tools)] if tools else []) + [DOWNLOADS]:
+        if (base / folder / exe).is_file():
+            return base / folder / exe
+    archive = fetch('zig-windows' if windows else 'zig-linux')
+    if windows:
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(DOWNLOADS)
+    else:
+        import tarfile
+        with tarfile.open(archive) as tar:
+            tar.extractall(DOWNLOADS, filter='tar')
+    if not (DOWNLOADS / folder / exe).is_file():
+        raise SystemExit('the Zig release did not unpack as expected')
+    return DOWNLOADS / folder / exe
+
+
 if __name__ == '__main__':
     name = sys.argv[1] if len(sys.argv) > 1 else ''
-    print(sdl2_windows_dll() if name == 'sdl2-windows-dll' else fetch(name))
+    print(sdl2_windows_dll() if name == 'sdl2-windows-dll' else zig_executable() if name == 'zig' else fetch(name))
