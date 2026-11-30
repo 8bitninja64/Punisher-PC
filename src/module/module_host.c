@@ -22,6 +22,7 @@
 #  include <windows.h>
 #else
 #  include <dlfcn.h>
+#  include <pthread.h>
 #  include <limits.h>
 #  include <unistd.h>
 #endif
@@ -36,6 +37,7 @@ extern const PunisherHostEntry g_punisher_runtime_hosts[];
 
 RECOMP_MODREG_TLS void **recomp_module_regs_tls;
 static const PunisherModule *s_module;
+static void thread_dump_start(void);
 
 static void fatal(const char *what, const char *detail)
 {
@@ -112,7 +114,23 @@ const PunisherModule *punisher_module(void)
     }
     fprintf(stderr, "[MODULE] %s: %u host functions bound\n", path, m->host_count);
     s_module = m;
+    thread_dump_start();
     return m;
+}
+
+/* Every bound thread's register table, for diagnostics that look at other threads
+ * (PUNISHER_THREAD_DUMP_SECS). Appended once per thread; never freed. */
+#define MAX_BOUND_THREADS 256
+static struct { unsigned long tid; void **table; } s_bound[MAX_BOUND_THREADS];
+static volatile long s_bound_count;
+
+static unsigned long current_thread_id(void)
+{
+#if defined(_WIN32)
+    return (unsigned long)GetCurrentThreadId();
+#else
+    return (unsigned long)pthread_self();
+#endif
 }
 
 void **recomp_module_regs_bind(void)
@@ -123,7 +141,61 @@ void **recomp_module_regs_bind(void)
     for (int i = 0; i < RECOMP_REG_COUNT; i++)
         if (!(table[i] = m->reg_addr(i))) fatal("game module lacks a register", NULL);
     recomp_module_regs_tls = table;
+#if defined(_WIN32)
+    long slot = InterlockedIncrement(&s_bound_count) - 1;
+#else
+    long slot = __sync_fetch_and_add(&s_bound_count, 1);
+#endif
+    if (slot < MAX_BOUND_THREADS) {
+        s_bound[slot].tid = current_thread_id();
+        s_bound[slot].table = table;
+    }
     return table;
+}
+
+/* PUNISHER_THREAD_DUMP_SECS=N (diagnostic): after N seconds, print every guest thread's
+ * esp and the code addresses on its guest stack (return addresses, most recent first),
+ * then again every N seconds. A stuck loader shows up as the thread whose addresses stop
+ * changing. Map addresses to functions offline with the generated recomp_funcs.h. */
+static void thread_dump_once(void)
+{
+    const uint8_t *mem = (const uint8_t *)g_xbox_mem_offset;
+    long n = s_bound_count < MAX_BOUND_THREADS ? s_bound_count : MAX_BOUND_THREADS;
+    fprintf(stderr, "[THREADS] %ld guest threads\n", n);
+    for (long i = 0; i < n; i++) {
+        uint32_t esp = *(volatile uint32_t *)s_bound[i].table[RECOMP_REG_g_esp];
+        fprintf(stderr, "[THREADS] tid=%lu esp=%08X:", s_bound[i].tid, (unsigned)esp);
+        for (uint32_t k = 0, shown = 0; mem && esp && k < 1024 && shown < 24; k++) {
+            uint32_t v = *(const volatile uint32_t *)(mem + esp + k * 4);
+            if (v >= g_xbox_code_lo && v < g_xbox_code_hi) { fprintf(stderr, " %08X", (unsigned)v); shown++; }
+        }
+        fputc('\n', stderr);
+    }
+    fflush(stderr);
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI thread_dump_main(LPVOID arg)
+{
+    for (;;) { Sleep((DWORD)(uintptr_t)arg * 1000u); thread_dump_once(); }
+}
+#else
+static void *thread_dump_main(void *arg)
+{
+    for (;;) { sleep((unsigned)(uintptr_t)arg); thread_dump_once(); }
+}
+#endif
+
+static void thread_dump_start(void)
+{
+    const char *v = getenv("PUNISHER_THREAD_DUMP_SECS");
+    unsigned secs = v ? (unsigned)strtoul(v, NULL, 10) : 0;
+    if (!secs) return;
+#if defined(_WIN32)
+    CloseHandle(CreateThread(NULL, 0, thread_dump_main, (LPVOID)(uintptr_t)secs, 0, NULL));
+#else
+    pthread_t t; pthread_create(&t, NULL, thread_dump_main, (void *)(uintptr_t)secs); pthread_detach(t);
+#endif
 }
 
 static void publish_memory(const PunisherModule *m)
