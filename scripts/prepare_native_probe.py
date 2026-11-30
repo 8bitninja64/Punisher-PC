@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import re
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK = ROOT / 'external/xboxrecomp'
@@ -9,8 +10,12 @@ OUT = ROOT / 'private/native_probe'
 EXPECTED = '890b23438f510c2b716eadc0da98040dcd927059d63a292fbe11a557771b5aa3'
 
 def main():
+    # --runtime-only (release and CI builds, no disc): the game module carries the XBE's
+    # SHA-256 and the runtime refuses any other (src/module/module_host.c), so the host
+    # needs no disc here; the strict stubs live in the module (gen_module_glue.py).
+    runtime_only = '--runtime-only' in sys.argv
     xbe = ROOT / 'private/extracted/default.xbe'
-    if hashlib.sha256(xbe.read_bytes()).hexdigest() != EXPECTED:
+    if not runtime_only and hashlib.sha256(xbe.read_bytes()).hexdigest() != EXPECTED:
         raise ValueError('unsupported XBE: rerun feasibility analysis before adapting this probe')
     OUT.mkdir(parents=True, exist_ok=True)
     source = (SDK / 'templates/new-game/src/main.c').read_text(encoding='utf-8')
@@ -52,6 +57,10 @@ def main():
     source = source.replace('xbox_path_init(YOUR_GAME_DIR, NULL);', 'xbox_path_init(YOUR_GAME_DIR, getenv("PUNISHER_SAVE_DIR") ? getenv("PUNISHER_SAVE_DIR") : "private/saves");')
     (OUT / 'main.c').write_text(source, encoding='utf-8')
     stubs = ROOT / 'private/generated/xboxrecomp/recomp_stubs_unresolved.c'
+    if runtime_only and not stubs.exists():
+        (OUT / 'UPSTREAM_LICENSE').write_bytes((SDK / 'LICENSE').read_bytes())
+        print('Prepared the native host for a runtime-only build (no disc)')
+        return
     if not stubs.exists():
         raise ValueError('code generation must finish before preparing the probe')
     names = re.findall(r'^void (sub_[0-9A-Fa-f]+)\(void\)', stubs.read_text(), re.M)

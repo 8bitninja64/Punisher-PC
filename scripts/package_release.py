@@ -20,6 +20,7 @@ The package is self-contained: unzip anywhere writable and run Punisher.cmd.
 import argparse
 import hashlib
 import io
+import os
 import json
 import shutil
 import subprocess
@@ -147,6 +148,7 @@ def main():
 
     (stage / 'Punisher.cmd').write_text(LAUNCHER_CMD, newline='\r\n')
     (stage / 'PACKAGED.json').write_text(json.dumps(dict(
+        version=os.environ.get('PUNISHER_VERSION', 'dev'),
         commit=commit, created=time.strftime('%Y-%m-%dT%H:%M:%S'), platform='windows-x64',
         runtime_sha256=receipt['sha256'], python='3.12.10', capstone='5.0.7', zig='0.17.0'), indent=1) + '\n')
     guard(stage)

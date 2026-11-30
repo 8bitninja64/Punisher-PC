@@ -55,9 +55,13 @@ def main():
                    dependency_pins=json.loads((ROOT/'dependencies.json').read_text()))
     # The game module (PUNISHER_GAME_MODULE): the translated code, beside the runtime.
     module = exe.parent/'punisher_game.dll'
+    cache = build/'CMakeCache.txt'
+    module_build = cache.is_file() and 'PUNISHER_GAME_MODULE:BOOL=ON' in cache.read_text(errors='replace')
     if module.is_file():
         receipt['game_module'] = dict(file=module.name, sha256=digest(module),
                                       pdb_sha256=digest(module.with_suffix('.pdb')) if module.with_suffix('.pdb').is_file() else None)
+    elif module_build:   # a runtime-only build (no disc): the first start compiles the module
+        receipt['game_module'] = dict(file=module.name, sha256=None, pdb_sha256=None)
     exe.with_suffix('.exe.build.json').write_text(json.dumps(receipt, indent=2)+'\n')
     print(json.dumps({k:receipt.get(k) for k in ('sha256', 'pdb_sha256', 'source_git_head', 'framework_patches', 'game_module')}, indent=2))
 

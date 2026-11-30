@@ -134,6 +134,7 @@ def main():
     for f in (out / 'punisher_linux',):
         os.chmod(f, 0o755)
     (stage / 'PACKAGED.json').write_text(json.dumps(dict(
+        version=os.environ.get('PUNISHER_VERSION', 'dev'),
         commit=commit, created=time.strftime('%Y-%m-%dT%H:%M:%S'), platform='linux-x64',
         runtime_sha256=exe_sha, glibc='.'.join(map(str, worst)), capstone='5.0.7', zig='0.17.0'), indent=1) + '\n')
     guard(stage)
