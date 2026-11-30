@@ -99,9 +99,29 @@ Linux build.
   - `tools/module_split/boundary.py` lists the actual crossing symbols from the objects;
   - `gen_module_glue.py` and `gen_runtime_glue.py` write the glue.
 
+**Phase A on Windows, 2026-11-30: works, opt-in, gate passed.** Build with
+`cmake -S . -B build/native-module -DPUNISHER_GAME_MODULE=ON`.
+- **What builds:** `punisher_game.dll` (`cmake/game_module`) and a runtime
+  `punisher_probe.exe` of 3.7 MB, against 39 MB for the single executable. The user allowed
+  editing the protected top-level `CMakeLists.txt`; their own 4 uncommitted lines are kept
+  out of every commit.
+- **Pre-declared AB/BA** (`private/test_evidence/module_ab_01`): levels harness, launcher
+  defaults, 900 frames, missions 1, 2, 4 and 8, order new, ref, ref, new.
+
+  | Mission | module/ref mean | p95 |
+  |---|---|---|
+  | The Chop Shop | 1.001 | 0.998 |
+  | Lucky's Bar | 1.025 | 1.034 |
+  | Grey's Funeral Home | 1.041 | 1.018 |
+  | Grand Nixon Island | 0.978 | 0.972 |
+
+  Gate: median of mean ratios at most 1.02, each at most 1.05, median p95 at most 1.03, all
+  runs valid. Result: 1.013, 1.041 and 1.008, all 16 runs with 900 frames and 0 faults.
+  **Passed:** the module costs no measurable frame time.
+
 **Next:**
-- The Windows module (`punisher_game.dll`). The top-level `CMakeLists.txt` carries the
-  user's uncommitted edits and is protected, so the Windows module build needs the user's
-  OK to touch that file, or its own CMake entry point.
-- Then the AB/BA frame-time gate on Windows (Linux has only lavapipe in WSL).
-- Then phase B (first-start compile).
+- Make the module the default build on both platforms, and give the launchers, setup and the
+  build receipts module awareness. The single executable stays as the rollback.
+- Phase B: first-start compile of the module with a bundled compiler (Zig/clang) and Python.
+  This needs a check that MSVC- and clang-built pieces mix: the runtime is MSVC, and guest
+  `setjmp`/`longjmp` crosses the module boundary.

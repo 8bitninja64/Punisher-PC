@@ -10,6 +10,24 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/private/native_probe/main.c")
   message(FATAL_ERROR "Run scripts/prepare_native_probe.py first")
 endif()
 add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX)
+file(GLOB GAME_CODE CONFIGURE_DEPENDS "${GEN}/*.c")
+list(FILTER GAME_CODE EXCLUDE REGEX "recomp_stubs_unresolved\\.c$")
+# PUNISHER_GAME_MODULE: the translated code is a separate DLL, punisher_game.dll,
+# loaded by punisher_probe.exe (src/module/module_abi.h, docs/RELEASE_MODEL_TENCHU.md).
+# The runtime then contains no game code and is built against the framework's
+# template header, with the guest registers in the module (RECOMP_REGS_IN_MODULE,
+# defined before the framework is added so its libraries get it too).
+option(PUNISHER_GAME_MODULE "Build the translated code as punisher_game.dll" OFF)
+set(ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+if(PUNISHER_GAME_MODULE)
+  add_subdirectory(cmake/game_module "${CMAKE_BINARY_DIR}/game_module")
+  add_compile_definitions(RECOMP_REGS_IN_MODULE)
+  set(RUNTIME_TYPES "${SDK}/templates/runtime")
+  set(PUNISHER_GAME_SOURCES src/module/module_host.c "${CMAKE_BINARY_DIR}/game_module/runtime_glue.c")
+else()
+  set(RUNTIME_TYPES "${GEN}")
+  set(PUNISHER_GAME_SOURCES private/native_probe/strict_stubs.c ${GAME_CODE})
+endif()
 add_subdirectory("${SDK}" "${CMAKE_BINARY_DIR}/xboxrecomp")
 
 if(MSVC)
@@ -23,10 +41,8 @@ if(MSVC)
 endif()
 target_include_directories(xbox_kernel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime")
 target_sources(xbox_kernel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/cpu_interrupts.c")
-file(GLOB GAME_CODE CONFIGURE_DEPENDS "${GEN}/*.c")
-list(FILTER GAME_CODE EXCLUDE REGEX "recomp_stubs_unresolved\\.c$")
-add_executable(punisher_probe private/native_probe/main.c private/native_probe/strict_stubs.c src/probe_diagnostics.c src/probe_crash.c src/probe_graphics.c src/probe_audio_capture.c src/runtime/image_blit.c src/probe_gpu_callbacks.c src/patches/uncensored/env_kill_color.c src/patches/uncensored/asset_overlay.c src/patches/widescreen/widescreen.c src/patches/cheats/cheats.c src/patches/frame_sync/frame_sync.c src/ui/f1_menu.cpp src/ui/f1_menu_ui.cpp ${GAME_CODE})
-target_include_directories(punisher_probe PRIVATE "${GEN}" "${SDK}/include")
+add_executable(punisher_probe private/native_probe/main.c src/probe_diagnostics.c src/probe_crash.c src/probe_graphics.c src/probe_audio_capture.c src/runtime/image_blit.c src/probe_gpu_callbacks.c src/patches/uncensored/env_kill_color.c src/patches/uncensored/asset_overlay.c src/patches/widescreen/widescreen.c src/patches/cheats/cheats.c src/patches/frame_sync/frame_sync.c src/ui/f1_menu.cpp src/ui/f1_menu_ui.cpp ${PUNISHER_GAME_SOURCES})
+target_include_directories(punisher_probe PRIVATE "${RUNTIME_TYPES}" "${SDK}/include" src/module)
 # In-game F1 menu: Dear ImGui 1.91.0 (MIT, pinned in dependencies.json; third_party/imgui-LICENSE).
 set(IMGUI "${CMAKE_CURRENT_SOURCE_DIR}/external/imgui")
 if(NOT EXISTS "${IMGUI}/imgui.h")
@@ -372,3 +388,25 @@ add_test(NAME renderer_submit_thread_texture COMMAND test_resource_alias --textu
 set_tests_properties(renderer_submit_thread_async renderer_submit_thread_queue renderer_submit_thread_deferred renderer_submit_thread_texture PROPERTIES ENVIRONMENT "PUNISHER_SUBMIT_THREAD=1;PUNISHER_SUBMIT_TEST_DELAY_US=200")
 add_test(NAME renderer_protection_leases COMMAND "${CMAKE_COMMAND}" -E env PUNISHER_PROTECTION_LEASES=1 "$<TARGET_FILE:test_resource_alias>" --texture)
 set_tests_properties(renderer_completion renderer_completion_reference PROPERTIES TIMEOUT 30)
+
+# ---- Game module: the runtime's glue, from its own sources (no game data).
+if(PUNISHER_GAME_MODULE)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  get_target_property(RUNTIME_SOURCES punisher_probe SOURCES)
+  set(RUNTIME_SCAN "")
+  foreach(source IN LISTS RUNTIME_SOURCES)
+    if(source MATCHES "\\.(c|cpp)$" AND NOT source MATCHES "runtime_glue\\.c$")
+      if(NOT IS_ABSOLUTE "${source}")
+        set(source "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
+      endif()
+      list(APPEND RUNTIME_SCAN "${source}")
+    endif()
+  endforeach()
+  add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/game_module/runtime_glue.c"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/module_split/gen_runtime_glue.py"
+            --out "${CMAKE_BINARY_DIR}/game_module/runtime_glue.c" ${RUNTIME_SCAN}
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/module_split/gen_runtime_glue.py" ${RUNTIME_SCAN}
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/patches/shared_hooks.inc"
+    VERBATIM)
+  add_dependencies(punisher_probe punisher_game)
+endif()

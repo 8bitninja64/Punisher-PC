@@ -3,7 +3,11 @@
  */
 #include <windows.h>
 #include <stdint.h>
+#ifdef RECOMP_REGS_IN_MODULE  /* the register lives in the game module */
+#include "kernel/recomp_module_regs.h"
+#else
 extern __declspec(thread) uint32_t g_eflags;
+#endif
 static __declspec(thread) int masked;
 static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION interrupt_lock;
