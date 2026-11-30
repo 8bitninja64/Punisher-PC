@@ -73,6 +73,21 @@ Each phase is committed only when verified on both platforms.
 
 ## Progress
 
+**Default since 2026-11-30.** The game module is the default build on Windows and Linux:
+`PUNISHER_GAME_MODULE` is ON, setup configures it explicitly, and the build receipts record
+`punisher_game.dll` / `.so`. Both launchers refuse a module that differs from the one
+recorded. Tests and probes link the framework without a module: `RECOMP_REGS_IN_MODULE`
+goes only to the framework libraries and the runtime (`cmake/RegsInModule.cmake`), and the
+others get the register file from `src/module/regs_local.c`.
+
+Checks on the default:
+- Windows ctest 107/107;
+- runtime_check_default, f1_menu_check, pad_menu_check and widescreen_check pass;
+- a cold start loads the module;
+- Linux module build ctest 37/38: the known lavapipe load flake, which passes alone 7/7.
+
+Rollback: `-DPUNISHER_GAME_MODULE=OFF` (one executable).
+
 **Phase A on Linux, 2026-11-30: works, opt-in.** Set `-DPUNISHER_GAME_MODULE=ON` in the
 Linux build.
 - **What builds:** `punisher_game.so`, the translated code plus `src/module/module_main.c` and

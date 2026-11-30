@@ -205,6 +205,15 @@ def main():
     if not EXE.is_file():
         raise FileNotFoundError(f'{EXE} not built; run python3 scripts/setup_from_iso.py')
     exe_hash = digest(EXE)
+    receipt_path = EXE.with_name(EXE.name + '.build.json')
+    receipt = json.loads(receipt_path.read_text()) if receipt_path.is_file() else {}
+    if receipt and receipt.get('sha256') != exe_hash:
+        raise ValueError('Executable does not match its build receipt')
+    # The translated code as a separate module (PUNISHER_GAME_MODULE builds).
+    if receipt.get('game_module'):
+        module = EXE.parent / receipt['game_module']['file']
+        if not module.is_file() or digest(module) != receipt['game_module']['sha256']:
+            raise ValueError('Game module missing or not the one this build recorded: ' + str(module))
     profile = (ROOT / 'private/play').resolve()
     saves = (profile / 'saves').resolve()
     if not profile.is_relative_to((ROOT / 'private').resolve()) or not saves.is_relative_to(profile):

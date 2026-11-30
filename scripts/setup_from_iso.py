@@ -17,7 +17,8 @@ already exists, so the command can be re-run safely:
  6. analyse the XBE and generate the recompiled C (private/generated)
  7. prepare the hash-gated native host
  8. configure and build punisher_probe (Windows) or punisher_linux
-    (platform/linux), then record its build receipt
+    (platform/linux) with the game module punisher_game.dll / .so (the
+    translated code), then record the build receipt
  9. build the uncensor overlay from the ISO (pinned hashes)
 10. extras: the GP-JIT audio (the dsp56300 0.1.3 release) and SDL2 for
     controllers. Copies in --tools (default ../_Tools) are used when present;
@@ -211,8 +212,10 @@ def build_linux(jobs):
     # vkd3d-shader (docs/LINUX_DXVK.md): pinned, built once into build/linux-deps.
     run(['bash', 'platform/linux/tools/setup_dxvk_deps.sh'], log=logs / 'dxvk_deps.log')
     step('DXVK renderer dependencies', 'ok')
-    run(['cmake', '-S', 'platform/linux', '-B', 'build/linux', '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=RelWithDebInfo'],
-        log=logs / 'configure_linux.log')
+    # The translated code is the game module punisher_game.so (docs/RELEASE_MODEL_TENCHU.md).
+    generator = [] if (ROOT / 'build/linux/CMakeCache.txt').exists() else ['-G', 'Ninja']
+    run(['cmake', '-S', 'platform/linux', '-B', 'build/linux', *generator, '-DCMAKE_BUILD_TYPE=RelWithDebInfo',
+         '-DPUNISHER_GAME_MODULE=ON'], log=logs / 'configure_linux.log')
     run(['ninja', '-C', 'build/linux', '-j', str(jobs), 'punisher_linux'], log=logs / 'build_linux.log')
     patches = sorted((ROOT / 'patches/xboxrecomp').glob('*.patch'))
     build_receipt = dict(sha256=sha(EXE), platform='linux',
@@ -221,6 +224,9 @@ def build_linux(jobs):
                          framework_patch_hashes={p.name: sha(p) for p in patches},
                          project_commit=git('rev-parse', 'HEAD'),
                          recorded=time.strftime('%Y-%m-%dT%H:%M:%S'))
+    module = EXE.parent / 'punisher_game.so'
+    if module.is_file():
+        build_receipt['game_module'] = dict(file=module.name, sha256=sha(module))
     EXE.with_name(EXE.name + '.build.json').write_text(json.dumps(build_receipt, indent=2) + '\n')
     step('native build', 'ok', exe_sha256=build_receipt['sha256'], target='punisher_linux')
 
@@ -229,13 +235,15 @@ def build(jobs):
     if LINUX:
         return build_linux(jobs)
     logs = ROOT / 'private/test_evidence/setup'
-    if not (ROOT / 'build/native/CMakeCache.txt').exists():
-        run(['cmake', '-S', '.', '-B', 'build/native', '-G', 'Visual Studio 17 2022', '-A', 'x64'], log=logs / 'configure.log')
+    # The translated code is the game module punisher_game.dll (docs/RELEASE_MODEL_TENCHU.md).
+    generator = [] if (ROOT / 'build/native/CMakeCache.txt').exists() else ['-G', 'Visual Studio 17 2022', '-A', 'x64']
+    run(['cmake', '-S', '.', '-B', 'build/native', *generator, '-DPUNISHER_GAME_MODULE=ON'], log=logs / 'configure.log')
     run(['cmake', '--build', 'build/native', '--config', 'RelWithDebInfo', '--target', 'punisher_probe',
          '--parallel', str(jobs), '--', '/nr:false'], log=logs / 'build.log')
     run([PY, 'scripts/record_native_build.py', '--build-log', str(logs / 'build.log'),
          '--runtime-change', 'setup_from_iso build'], log=logs / 'record.log')
-    step('native build', 'ok', exe_sha256=sha(EXE))
+    module = EXE.parent / 'punisher_game.dll'
+    step('native build', 'ok', exe_sha256=sha(EXE), game_module_sha256=sha(module) if module.is_file() else None)
 
 
 def overlay(iso):

@@ -53,8 +53,13 @@ def main():
                    framework_patch_hashes={p.name:digest(p) for p in patches},
                    source_sha256={str(p.relative_to(ROOT)):digest(p) for p in sorted(set(sources))},
                    dependency_pins=json.loads((ROOT/'dependencies.json').read_text()))
+    # The game module (PUNISHER_GAME_MODULE): the translated code, beside the runtime.
+    module = exe.parent/'punisher_game.dll'
+    if module.is_file():
+        receipt['game_module'] = dict(file=module.name, sha256=digest(module),
+                                      pdb_sha256=digest(module.with_suffix('.pdb')) if module.with_suffix('.pdb').is_file() else None)
     exe.with_suffix('.exe.build.json').write_text(json.dumps(receipt, indent=2)+'\n')
-    print(json.dumps({k:receipt[k] for k in ('sha256', 'pdb_sha256', 'source_git_head', 'framework_patches')}, indent=2))
+    print(json.dumps({k:receipt.get(k) for k in ('sha256', 'pdb_sha256', 'source_git_head', 'framework_patches', 'game_module')}, indent=2))
 
 
 if __name__ == '__main__':

@@ -37,7 +37,7 @@ def main():
     (ev / 'native').mkdir(parents=True, exist_ok=True)
     for n in ('punisher_probe.exe', 'punisher_probe.pdb', 'punisher_probe.exe.build.json'):
         shutil.copy2(ROOT / 'build/native/RelWithDebInfo' / n, ev / 'native' / n)
-    for f in ('SDL2.dll', 'gamecontrollerdb.txt', 'controllers.json'):
+    for f in ('punisher_game.dll', 'punisher_game.pdb', 'SDL2.dll', 'gamecontrollerdb.txt', 'controllers.json'):
         src = ROOT / 'build/native/RelWithDebInfo' / f
         if src.exists():
             shutil.copy2(src, ev / 'native' / f)

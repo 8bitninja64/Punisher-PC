@@ -15,13 +15,12 @@ list(FILTER GAME_CODE EXCLUDE REGEX "recomp_stubs_unresolved\\.c$")
 # PUNISHER_GAME_MODULE: the translated code is a separate DLL, punisher_game.dll,
 # loaded by punisher_probe.exe (src/module/module_abi.h, docs/RELEASE_MODEL_TENCHU.md).
 # The runtime then contains no game code and is built against the framework's
-# template header, with the guest registers in the module (RECOMP_REGS_IN_MODULE,
-# defined before the framework is added so its libraries get it too).
-option(PUNISHER_GAME_MODULE "Build the translated code as punisher_game.dll" OFF)
+# template header, with the guest registers in the module (RECOMP_REGS_IN_MODULE on
+# the framework libraries and the runtime; cmake/RegsInModule.cmake).
+option(PUNISHER_GAME_MODULE "Build the translated code as punisher_game.dll (off: one executable)" ON)
 set(ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 if(PUNISHER_GAME_MODULE)
   add_subdirectory(cmake/game_module "${CMAKE_BINARY_DIR}/game_module")
-  add_compile_definitions(RECOMP_REGS_IN_MODULE)
   set(RUNTIME_TYPES "${SDK}/templates/runtime")
   set(PUNISHER_GAME_SOURCES src/module/module_host.c "${CMAKE_BINARY_DIR}/game_module/runtime_glue.c")
 else()
@@ -29,6 +28,10 @@ else()
   set(PUNISHER_GAME_SOURCES private/native_probe/strict_stubs.c ${GAME_CODE})
 endif()
 add_subdirectory("${SDK}" "${CMAKE_BINARY_DIR}/xboxrecomp")
+if(PUNISHER_GAME_MODULE)
+  include(cmake/RegsInModule.cmake)
+  punisher_regs_in_module_setup("${SDK}" "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
 
 if(MSVC)
   # RelWithDebInfo defaults to /Ob1. These software GPU files contain hot
@@ -43,6 +46,9 @@ target_include_directories(xbox_kernel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/
 target_sources(xbox_kernel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/cpu_interrupts.c")
 add_executable(punisher_probe private/native_probe/main.c src/probe_diagnostics.c src/probe_crash.c src/probe_graphics.c src/probe_audio_capture.c src/runtime/image_blit.c src/probe_gpu_callbacks.c src/patches/uncensored/env_kill_color.c src/patches/uncensored/asset_overlay.c src/patches/widescreen/widescreen.c src/patches/cheats/cheats.c src/patches/frame_sync/frame_sync.c src/ui/f1_menu.cpp src/ui/f1_menu_ui.cpp ${PUNISHER_GAME_SOURCES})
 target_include_directories(punisher_probe PRIVATE "${RUNTIME_TYPES}" "${SDK}/include" src/module)
+if(PUNISHER_GAME_MODULE)
+  punisher_regs_in_module(punisher_probe)
+endif()
 # In-game F1 menu: Dear ImGui 1.91.0 (MIT, pinned in dependencies.json; third_party/imgui-LICENSE).
 set(IMGUI "${CMAKE_CURRENT_SOURCE_DIR}/external/imgui")
 if(NOT EXISTS "${IMGUI}/imgui.h")

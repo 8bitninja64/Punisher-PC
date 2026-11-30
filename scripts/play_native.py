@@ -339,6 +339,11 @@ def main():
     receipt = json.loads(receipt_path.read_text()) if receipt_path.exists() else {}
     if receipt_path.exists() and receipt.get('sha256') != exe_hash:
         raise ValueError('Executable does not match its build receipt')
+    # The translated code as a separate module (PUNISHER_GAME_MODULE builds).
+    if receipt.get('game_module'):
+        module = exe.parent / receipt['game_module']['file']
+        if not module.is_file() or digest(module) != receipt['game_module']['sha256']:
+            raise ValueError('Game module missing or not the one this build recorded: ' + str(module))
     # One build, one launcher: play from the profile that holds the player's
     # progress (earlier sessions used private/play/raw_candidate_1097 through
     # the archived playable launcher); otherwise the default profile.
@@ -436,7 +441,7 @@ def main():
         env['RECOMP_DISPLAY_ASPECT'] = '16:9'
     report = dict(audio_backend='legacy-bypass' if args.legacy_audio else ('xemu-c' if args.gp_dsp else 'verified-gp-jit'),
                   gp_backend_sha256=digest(gp_jit) if gp_jit is not None else None,
-                  executable=str(exe), executable_sha256=exe_hash, saves=str(saves),
+                  executable=str(exe), executable_sha256=exe_hash, game_module=(receipt.get('game_module') or {}).get('sha256'), saves=str(saves),
                   seed_needed=not saves.exists(), fixture=str(FIXTURE) if use_fixture else None, scale=args.scale,
                   settings={k: v for k, v in env.items() if k.startswith(('RECOMP_', 'PUNISHER_'))})
     if args.check:
