@@ -1,0 +1,69 @@
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -123,6 +123,12 @@
+ void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
+                                              void (*present_sync)(void));
+ 
++/* Execution callbacks: submit drains owned draws; finish completes/readbacks
++ * before guest semaphore publication; zpass returns real accumulated samples,
++ * optionally resetting the counter. Register after the backend. */
++void nv2a_backend_register_execution_callbacks(void (*submit)(void),
++    void (*finish)(void), uint32_t (*zpass)(int reset));
++
+ /* Decode a whole texture to 0xAARRGGBB, row-major, width*height entries.
+  * Handles every format the executor can sample (swizzled, linear, DXT).
+  * Returns 0 if the format is not supported. */
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -787,11 +787,19 @@
+ 
+ static const Nv2aBackend *s_backend;
+ static void (*s_backend_present_sync)(void);
++static void (*s_backend_submit)(void), (*s_backend_finish)(void);
++static uint32_t (*s_backend_zpass)(int);
++void nv2a_backend_register_execution_callbacks(void (*submit)(void),
++    void (*finish)(void), uint32_t (*zpass)(int))
++{
++    s_backend_submit=submit; s_backend_finish=finish; s_backend_zpass=zpass;
++}
+ 
+ void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
+                                              void (*present_sync)(void))
+ {
+     s_backend = backend;
++    nv2a_backend_register_execution_callbacks(NULL,NULL,NULL);
+     s_backend_present_sync = backend ? present_sync : NULL;
+ }
+ 
+@@ -3155,6 +3163,7 @@
+ void nv2a_pb_exec_flush(void)
+ {
+     if (s_xfq_n) xf_queue_flush();
++    if (s_backend_submit) s_backend_submit();
+ }
+ 
+ static void xf_queue_push(const XfTri *T)
+@@ -4346,6 +4355,7 @@
+     if (subch == 0 && method == 0x1D70 && s_sem_resolver)
+         s_sem_va = s_sem_resolver();
+     if (subch == 0 && method == 0x1D70 && s_sem_va) {
++        if (s_backend_finish) s_backend_finish();
+         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+         *(volatile uint32_t *)(mem + s_sem_va) = param;
+         return;
+@@ -4518,6 +4528,7 @@
+     case 0x09C0: memcpy(&s_gpu.fog_param[0], &param, 4); break;
+     case 0x09C4: memcpy(&s_gpu.fog_param[1], &param, 4); break;
+     case 0x17C8:                                  /* CLEAR_REPORT_VALUE */
++        if (s_backend_zpass) s_backend_zpass(1);
+         s_gpu.zpass_count = 0;
+         break;
+     case 0x17CC:                                  /* SET_ZPASS_PIXEL_COUNT_ENABLE */
+@@ -4535,6 +4546,7 @@
+         uint32_t at = dma_resolve(param & 0x00FFFFFFu);
+         uint64_t stamp = (uint64_t)s_gpu.reports++ * 1000u;
+         memcpy(mem + at, &stamp, 8);
++        if (s_backend_zpass) s_gpu.zpass_count=s_backend_zpass(0);
+         memcpy(mem + at + 8, &s_gpu.zpass_count, 4);
+         memset(mem + at + 12, 0, 4);
+         break;

@@ -1,0 +1,29 @@
+--- a/src/kernel/kernel_file.c
++++ b/src/kernel/kernel_file.c
+@@ -1308,7 +1308,14 @@
+     if (ByteOffset && ByteOffset->QuadPart >= 0)
+         lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
+ 
++    /* As on Windows: native I/O into guest memory raises no user-mode fault
++     * (read() returns EFAULT on a protected page), so the host-I/O observers
++     * open the range first and close it after. */
++    { extern void xbox_ContiguousHostIo(void *, size_t, int);
++      xbox_ContiguousHostIo(Buffer, Length, 1); }
+     ssize_t n = read(fd, Buffer, Length);
++    { int saved = errno; extern void xbox_ContiguousHostIo(void *, size_t, int);
++      xbox_ContiguousHostIo(Buffer, Length, 0); errno = saved; }
+     if (n < 0) {
+         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
+         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
+@@ -1345,7 +1352,11 @@
+     if (ByteOffset && ByteOffset->QuadPart >= 0)
+         lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
+ 
++    { extern void xbox_ContiguousHostIo(void *, size_t, int);
++      xbox_ContiguousHostIo(Buffer, Length, 1); }
+     ssize_t n = write(fd, Buffer, Length);
++    { int saved = errno; extern void xbox_ContiguousHostIo(void *, size_t, int);
++      xbox_ContiguousHostIo(Buffer, Length, 0); errno = saved; }
+     if (n < 0) {
+         XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
+         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;

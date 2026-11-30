@@ -1,0 +1,28 @@
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -55,6 +55,13 @@
+ 
+ #include <xinput.h>
+ #pragma comment(lib, "xinput.lib")
++
++#ifdef PUNISHER_SDL_INPUT
++#include "controller_sdl.h"
++#define XInputGetState punisher_controller_state
++#define XInputSetState punisher_controller_rumble
++#define XInputGetCapabilities punisher_controller_caps
++#endif
+ 
+ static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS] = { FALSE };
+ static DWORD g_last_packet[XBOX_MAX_CONTROLLERS] = { 0 };
+--- a/src/input/CMakeLists.txt
++++ b/src/input/CMakeLists.txt
+@@ -35,3 +35,9 @@
+ else()
+     target_compile_options(xbox_input PRIVATE -Wall -Wextra -O2)
+ endif()
++
++if(WIN32)
++    target_sources(xbox_input PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../src/runtime/controller_sdl.c")
++    target_include_directories(xbox_input PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../src/runtime")
++    target_compile_definitions(xbox_input PRIVATE PUNISHER_SDL_INPUT)
++endif()

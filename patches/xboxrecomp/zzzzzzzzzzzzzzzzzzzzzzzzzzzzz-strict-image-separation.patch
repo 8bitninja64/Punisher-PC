@@ -1,0 +1,57 @@
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -4159,13 +4159,17 @@
+  * image whose BSS runs past 48 MB would otherwise leave almost no window.
+  *
+  * Opt-in (RECOMP_CONTIG_AVOID_IMAGE=1): it moves every block above the
+- * image, and game glue names some of them by address (a DSP doorbell, say). */
++ * image, and game glue names some of them by address (a DSP doorbell, say).
++ * Mode 2 is strict: never fall back into image pages when the permitted range
++ * is full. The Punisher stores decoded movie PCM in image BSS; a fallback
++ * silently gives that physical address a second backing page. */
+ static int contig_avoid_image(void)
+ {
+     static int on = -1;
+     if (on < 0) {
+         const char *e = getenv("RECOMP_CONTIG_AVOID_IMAGE");
+-        on = e && atoi(e) != 0;
++        int value = e ? atoi(e) : 0;
++        on = value >= 2 ? 2 : (value != 0);
+     }
+     return on;
+ }
+@@ -4201,7 +4205,8 @@
+ 
+     contig_lock();
+     if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
+-    for (pass = contig_avoid_image() ? 0 : 1; pass < 2 && !result; pass++) {
++    int image_mode = contig_avoid_image();
++    for (pass = image_mode ? 0 : 1; pass < (image_mode == 2 ? 1u : 2u) && !result; pass++) {
+         int avoid = pass == 0;
+         p = (lo_page + align_pages - 1) & ~(align_pages - 1);
+         while ((uint64_t)p + n <= limit) {
+@@ -4229,7 +4234,7 @@
+     } else {
+         uint32_t best = 0, run = 0;
+         for (q = 0; q < CONTIG_USABLE; q++) {
+-            run = g_contig_used[q] ? 0 : run + 1;
++            run = contig_page_free(q, image_mode == 2) ? run + 1 : 0;
+             if (run > best) best = run;
+         }
+         fprintf(stderr, "  [CONTIG] arena exhausted (%u requested, align %u, "
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -1092,7 +1092,12 @@
+      * 0x80000000 | lowest back. Satisfying that from the heap fails the assert
+      * and leaves its whole memory map wrong.
+      */
+-    if (low && high >= low && (high - low + 1) <= size + 0x1000) {
++    /* Strict image separation must also cover exact-address requests.
++     * Use the checked allocator below: it honours the range and refuses an
++     * image collision instead of zeroing/claiming a second physical copy. */
++    const char *image_policy = getenv("RECOMP_CONTIG_AVOID_IMAGE");
++    int strict_image = image_policy && atoi(image_policy) >= 2;
++    if (!strict_image && low && high >= low && (high - low + 1) <= size + 0x1000) {
+         xbox_va = XBOX_PHYSICAL_MIRROR_BASE + low;
+ 
+         /* The console hands out zeroed pages here, and titles rely on it:

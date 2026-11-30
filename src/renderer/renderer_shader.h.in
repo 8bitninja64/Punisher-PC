@@ -1,0 +1,4 @@
+#pragma once
+static const char renderer_shader[] = R"NVSHADER(@RENDERER_SHADER_SOURCE@)NVSHADER";
+
+static const char fixed_function_source[]=R"FFP(@FIXED_FUNCTION_SOURCE@)FFP";

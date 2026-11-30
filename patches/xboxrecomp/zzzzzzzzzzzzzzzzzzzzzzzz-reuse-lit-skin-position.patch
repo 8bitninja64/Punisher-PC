@@ -1,0 +1,95 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -1994,38 +1994,60 @@
+     return on;
+ }
+ 
+-static int lit_color(uint32_t index, float out[4])
++static int lit_color(uint32_t index, const float position[4],
++                     const float skin_weights[4], float out[4])
+ {
+     const float *mv = (const float *)&s_reg[0x0480 / 4];
+-    float pos[4], nrm[4], vc[4], e[3], n[3], len;
++    float nrm[4], vc[4], e[3], n[3], len;
+     uint32_t mask = s_reg[0x03BC / 4], colmat = s_reg[0x0298 / 4];
+     int i, have_vc;
+ 
+     if (!s_reg[0x0314 / 4] || !s_gpu.attr[2].size)
+         return 0;
+-    if (!fetch_attr(&s_gpu.attr[0], index, pos)
+-     || !fetch_attr(&s_gpu.attr[2], index, nrm))
++#ifdef PUNISHER_FFP_LIGHTING_REFERENCE
++    float pos[4];
++    if (!fetch_attr(&s_gpu.attr[0], index, pos)) return 0;
++#else
++    const float *pos = position;
++#endif
++    if (!fetch_attr(&s_gpu.attr[2], index, nrm))
+         return 0;
+     have_vc = fetch_attr(color_attr(), index, vc);
+ 
++#ifdef PUNISHER_FFP_LIGHTING_REFERENCE
+     for (i = 0; i < 3; i++) {
+         e[i] = mv[4 * i] * pos[0] + mv[4 * i + 1] * pos[1]
+              + mv[4 * i + 2] * pos[2] + mv[4 * i + 3];
+         n[i] = mv[4 * i] * nrm[0] + mv[4 * i + 1] * nrm[1]
+              + mv[4 * i + 2] * nrm[2];
+     }
++#endif
+     {
+         unsigned skin = s_reg[0x0328 / 4];
+         if (skin >= 1 && skin <= 6) {
+-            float weights[4], eye[4], normal[4];
++            float normal[4];
++#ifdef PUNISHER_FFP_LIGHTING_REFERENCE
++            float weights[4], eye[4];
+             if (s_gpu.attr[1].size) fetch_attr(&s_gpu.attr[1], index, weights);
+             else memcpy(weights, s_gpu.imm_attr[1], sizeof weights);
+             nv2a_skin_transform(skin, mv, pos, weights, eye);
++#else
++            /* ffp_vertex already fetched these weights and transformed this
++             * position. Reuse within this vertex only, never across draws. */
++            const float *weights = skin_weights, *eye = position;
++#endif
+             nrm[3] = 0.0f;
+             nv2a_skin_transform(skin, (const float *)&s_reg[0x0580 / 4],
+                                 nrm, weights, normal);
+             for (i = 0; i < 3; i++) { e[i] = eye[i]; n[i] = normal[i]; }
+         }
++#ifndef PUNISHER_FFP_LIGHTING_REFERENCE
++        else for (i = 0; i < 3; i++) {
++            /* Preserve the unskinned lighting path's implicit position w=1. */
++            e[i] = mv[4*i]*pos[0] + mv[4*i+1]*pos[1] + mv[4*i+2]*pos[2] + mv[4*i+3];
++            n[i] = mv[4*i]*nrm[0] + mv[4*i+1]*nrm[1] + mv[4*i+2]*nrm[2];
++        }
++#endif
+     }
+     len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+     if (len > 1e-8f) { n[0] /= len; n[1] /= len; n[2] /= len; }
+@@ -2091,7 +2113,7 @@
+ static int ffp_vertex(uint32_t index, Nv2aVshOutput *out)
+ {
+     const float *m = s_gpu.composite, *off = nv2a_vsh_constant(59);
+-    float in[4], clip[4], c[4], w;
++    float in[4], weights[4], clip[4], c[4], w;
+     uint32_t st;
+     int i;
+ 
+@@ -2102,7 +2124,7 @@
+     {
+         unsigned skin = s_reg[0x0328 / 4];
+         if (skin >= 1 && skin <= 6) {
+-            float weights[4], eye[4];
++            float eye[4];
+             if (s_gpu.attr[1].size) fetch_attr(&s_gpu.attr[1], index, weights);
+             else memcpy(weights, s_gpu.imm_attr[1], sizeof weights);
+             nv2a_skin_transform(skin, (const float *)&s_reg[0x0480 / 4],
+@@ -2127,7 +2149,7 @@
+     out->pos[2] = clip[2] / w + off[2];
+     out->pos[3] = w;
+ 
+-    if (!lit_color(index, c) && !fetch_attr(color_attr(), index, c))
++    if (!lit_color(index, in, weights, c) && !fetch_attr(color_attr(), index, c))
+         c[0] = c[1] = c[2] = c[3] = 1.0f;
+     for (i = 0; i < 4; i++)
+         out->d0[i] = c[i] < 0.0f ? 0.0f : c[i] > 1.0f ? 1.0f : c[i];

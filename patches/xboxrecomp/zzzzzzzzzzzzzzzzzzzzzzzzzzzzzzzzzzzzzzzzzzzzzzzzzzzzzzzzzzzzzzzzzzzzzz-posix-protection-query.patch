@@ -1,0 +1,165 @@
+--- a/src/platform/win32_compat.c
++++ b/src/platform/win32_compat.c
+@@ -1586,6 +1586,8 @@
+     return p;
+ }
+ 
++static void prot_forget(const void *address, size_t size);  /* with VirtualProtect below */
++
+ BOOL VirtualFree(LPVOID address, SIZE_T size, DWORD freeType)
+ {
+     if (freeType & MEM_RELEASE) {
+@@ -1597,6 +1599,7 @@
+         size_t len = view_take(address);
+         if (size == 0) size = len;
+         if (size == 0) return FALSE;
++        prot_forget(address, size);
+         return munmap(address, size) == 0;
+     }
+     if (freeType & MEM_DECOMMIT)
+@@ -1604,10 +1607,125 @@
+     return TRUE;
+ }
+ 
++/* Page protections VirtualProtect set, so VirtualQuery and the old
++ * protection report what is actually in force, as on Windows (they used to
++ * say PAGE_READWRITE always; a renderer that guards pages and checks them
++ * back cannot work with that). Only pages not PAGE_READWRITE are stored:
++ * a page number -> protection table, linear probing, backward-shift delete.
++ * The lock is never held around an access to guarded memory, so taking it
++ * in an access-fault handler (which may call VirtualProtect) cannot recurse. */
++static pthread_mutex_t s_prot_lock = PTHREAD_MUTEX_INITIALIZER;
++static uintptr_t *s_prot_keys;   /* page + 1; 0 = empty */
++static DWORD *s_prot_values;
++static size_t s_prot_cap, s_prot_count;
++
++static size_t prot_slot(uintptr_t key) { return (size_t)((key * 0x9E3779B97F4A7C15ull) >> 20) & (s_prot_cap - 1); }
++
++static int prot_grow(void)
++{
++    size_t old_cap = s_prot_cap, cap = old_cap ? old_cap * 2 : 1u << 14;
++    uintptr_t *old_keys = s_prot_keys; DWORD *old_values = s_prot_values;
++    uintptr_t *keys = (uintptr_t *)calloc(cap, sizeof *keys);
++    DWORD *values = (DWORD *)calloc(cap, sizeof *values);
++    if (!keys || !values) { free(keys); free(values); return 0; }
++    s_prot_keys = keys; s_prot_values = values; s_prot_cap = cap;
++    for (size_t i = 0; i < old_cap; i++)
++        if (old_keys[i]) {
++            size_t j = prot_slot(old_keys[i]);
++            while (keys[j]) j = (j + 1) & (cap - 1);
++            keys[j] = old_keys[i]; values[j] = old_values[i];
++        }
++    free(old_keys); free(old_values);
++    return 1;
++}
++
++static DWORD prot_get(uintptr_t page)
++{
++    if (!s_prot_cap) return PAGE_READWRITE;
++    for (size_t j = prot_slot(page + 1); s_prot_keys[j]; j = (j + 1) & (s_prot_cap - 1))
++        if (s_prot_keys[j] == page + 1) return s_prot_values[j];
++    return PAGE_READWRITE;
++}
++
++static void prot_remove(uintptr_t page)
++{
++    if (!s_prot_cap) return;
++    size_t j = prot_slot(page + 1);
++    while (s_prot_keys[j] && s_prot_keys[j] != page + 1) j = (j + 1) & (s_prot_cap - 1);
++    if (!s_prot_keys[j]) return;
++    s_prot_keys[j] = 0; s_prot_count--;
++    /* Backward-shift the cluster that follows. */
++    for (size_t k = (j + 1) & (s_prot_cap - 1); s_prot_keys[k]; k = (k + 1) & (s_prot_cap - 1)) {
++        size_t home = prot_slot(s_prot_keys[k]);
++        if ((k > j && (home <= j || home > k)) || (k < j && (home <= j && home > k))) {
++            s_prot_keys[j] = s_prot_keys[k]; s_prot_values[j] = s_prot_values[k];
++            s_prot_keys[k] = 0; j = k;
++        }
++    }
++}
++
++static void prot_set(uintptr_t page, DWORD protect)
++{
++    if ((protect & 0xFF) == PAGE_READWRITE) { prot_remove(page); return; }
++    if ((s_prot_count + 1) * 2 > s_prot_cap && !prot_grow()) return;
++    size_t j = prot_slot(page + 1);
++    while (s_prot_keys[j] && s_prot_keys[j] != page + 1) j = (j + 1) & (s_prot_cap - 1);
++    if (!s_prot_keys[j]) { s_prot_keys[j] = page + 1; s_prot_count++; }
++    s_prot_values[j] = protect & 0xFF;
++}
++
++/* The pages of [address, address + size) return to the default (unmapped or freed). */
++static void prot_forget(const void *address, size_t size)
++{
++    uintptr_t first = (uintptr_t)address >> 12, last = ((uintptr_t)address + size + 4095) >> 12;
++    pthread_mutex_lock(&s_prot_lock);
++    if (s_prot_count)
++        for (uintptr_t page = first; page < last; page++) prot_remove(page);
++    pthread_mutex_unlock(&s_prot_lock);
++}
++
++/* VirtualQuery's protection at an address, and the length of the run of pages
++ * with that protection, capped at `limit` bytes. */
++static DWORD prot_query(const void *address, size_t limit, size_t *run)
++{
++    uintptr_t page = (uintptr_t)address >> 12, end = ((uintptr_t)address + limit + 4095) >> 12;
++    pthread_mutex_lock(&s_prot_lock);
++    DWORD protect = prot_get(page);
++    uintptr_t next = page + 1;
++    if (s_prot_count)
++        while (next < end && prot_get(next) == protect) next++;
++    else
++        next = end;
++    pthread_mutex_unlock(&s_prot_lock);
++    size_t bytes = (size_t)((next << 12) - (uintptr_t)address);
++    *run = bytes < limit ? bytes : limit;
++    return protect;
++}
++
+ BOOL VirtualProtect(LPVOID address, SIZE_T size, DWORD newProtect, PDWORD oldProtect)
+ {
+-    if (oldProtect) *oldProtect = PAGE_READWRITE;
+-    return mprotect(address, size, prot_from_page(newProtect)) == 0;
++    /* Win32: the pages the range touches (mprotect wants an aligned start),
++     * and an unknown protection value is an error, not read-write. */
++    uintptr_t first = (uintptr_t)address >> 12, last = ((uintptr_t)address + size + 4095) >> 12;
++    switch (newProtect & 0xFF) {
++    case PAGE_NOACCESS: case PAGE_READONLY: case PAGE_READWRITE:
++    case PAGE_EXECUTE: case PAGE_EXECUTE_READ: case PAGE_EXECUTE_READWRITE:
++    case 0x08: case 0x80: /* PAGE_WRITECOPY, PAGE_EXECUTE_WRITECOPY: read-write, as before */
++        break;
++    default:
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    pthread_mutex_lock(&s_prot_lock);
++    if (oldProtect) *oldProtect = prot_get(first);
++    if (mprotect((void *)(first << 12), (size_t)((last - first) << 12), prot_from_page(newProtect)) != 0) {
++        pthread_mutex_unlock(&s_prot_lock);
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    for (uintptr_t page = first; page < last; page++) prot_set(page, newProtect);
++    pthread_mutex_unlock(&s_prot_lock);
++    return TRUE;
+ }
+ 
+ /* ===================================================================== */
+@@ -2137,6 +2255,7 @@
+ {
+     size_t len = view_take(baseAddr);
+     if (len == 0) return FALSE;
++    prot_forget(baseAddr, len);
+     return munmap((void *)baseAddr, len) == 0;
+ }
+ 
+@@ -2200,7 +2319,8 @@
+      * reports and what callers sizing a copy out of it depend on. */
+     buffer->RegionSize       = len - (size_t)((uintptr_t)address - (uintptr_t)base);
+     buffer->State            = MEM_COMMIT;
+-    buffer->Protect          = PAGE_READWRITE;
++    /* What VirtualProtect set, over the run of pages that share it. */
++    buffer->Protect          = prot_query(address, buffer->RegionSize, &buffer->RegionSize);
+     buffer->Type             = MEM_PRIVATE;
+     return sizeof(*buffer);
+ }

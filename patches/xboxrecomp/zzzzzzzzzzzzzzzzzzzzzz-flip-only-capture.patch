@@ -1,0 +1,20 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3828,7 +3828,7 @@
+      * triangles went down correctly just before it. A few frames that actually
+      * contain geometry are worth more than any number of clears. */
+     if (s_gpu.tris_drawn != before && s_drawn_dumps < FB_DUMP_AFTER_DRAW
+-        && !s_flip_dumping) {
++        && !s_flip_dumping && !getenv("RECOMP_FB_DUMP_FLIPS")) {
+         s_drawn_dumps++;
+         dump_surface_bmp();
+     }
+@@ -5198,7 +5198,7 @@
+             s_gpu.min_x, s_gpu.max_x, s_gpu.min_y, s_gpu.max_y);
+     /* One picture per report rather than per clear: a title clears hundreds of
+      * times a second and nobody wants that many files. */
+-    if (!s_flip_dumping)
++    if (!s_flip_dumping && !getenv("RECOMP_FB_DUMP_FLIPS"))
+         dump_surface_bmp();
+ 
+     /* Drawn and skipped separately: "nothing appeared" and "every batch needed

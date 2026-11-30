@@ -1,0 +1,35 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3549,10 +3549,16 @@
+ /* Optional FFP producer. No GPU work is handed off until every projection
+  * has passed the same whole-batch rejection as ffp_vertex. Unknown/nonfinite
+  * data and unsupported state keep the existing CPU route. */
++static int fixed_epoch_mode=-1;
+ static int try_fixed_backend(void) {
++    if(fixed_epoch_mode<0){const char *option=getenv("PUNISHER_FIXED_INDEX_EPOCH");fixed_epoch_mode=option&&option[0]=='1';
++        fprintf(stderr,"[FIXED INDEX EPOCH] enabled=%d\n",fixed_epoch_mode);}
+     static float (*inputs)[9][4];
+     static uint32_t stream[21844],triangles[65532],vertex_indices[21844];
+-    uint32_t cache_index[4096],cache_slot[4096],vertices=0,count=0,n=s_gpu.idx_count;
++    uint32_t local_index[4096],local_slot[4096],vertices=0,count=0,n=s_gpu.idx_count;
++    static uint32_t saved_index[4096],saved_slot[4096],tags[4096],epoch;
++    uint32_t *cache_index=fixed_epoch_mode?saved_index:local_index;
++    uint32_t *cache_slot=fixed_epoch_mode?saved_slot:local_slot;
+     float constants[NV2A_FIXED_CONSTANTS][4];
+     Nv2aFixedBatch raw;Nv2aSurface surf;Nv2aRenderState rs;Nv2aTexture textures[4];Nv2aBatch batch;
+     static int no_rc=-1,capture_enabled=-1,near_clip_enabled=-1;
+@@ -3563,9 +3569,12 @@
+     if(n<3 || n>21844 || s_fixed_min_vertices>21844 || n/3<s_fixed_min_vertices)return 0;
+     if(!s_reg[0x0314/4] || !s_reg[0x03bc/4] || !s_gpu.attr[2].size)return 0;
+     unsigned mode=s_reg[0x0328/4];if(mode>6)return 0;
+-    memset(cache_slot,0xFF,sizeof cache_slot);
++    if(fixed_epoch_mode){
++        if(++epoch==0){memset(tags,0,sizeof tags);epoch=1;}
++    }else memset(cache_slot,0xFF,sizeof local_slot);
+     for(uint32_t i=0;i<n;++i){uint32_t index=s_gpu.idx[i],hash=index&4095u;
+-        if(cache_slot[hash]!=UINT32_MAX && cache_index[hash]==index){stream[i]=cache_slot[hash];continue;}
++        if((fixed_epoch_mode?tags[hash]==epoch:cache_slot[hash]!=UINT32_MAX) && cache_index[hash]==index){stream[i]=cache_slot[hash];continue;}
++        if(fixed_epoch_mode)tags[hash]=epoch;
+         cache_index[hash]=index;cache_slot[hash]=vertices;vertex_indices[vertices]=index;stream[i]=vertices++;
+     }
+     if(vertices<s_fixed_min_vertices)return 0;

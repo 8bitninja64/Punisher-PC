@@ -1,0 +1,51 @@
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -4741,3 +4741,17 @@
+     return NULL;
+ #endif
+ }
++
++/* Native kernel I/O does not necessarily raise a user-mode access fault.
++ * Observers retire these ranges before the host call, never just unprotect
++ * temporarily while another renderer callback could rearm them.
++ */
++static void (*g_contiguous_host_access)(void *, size_t);
++void xbox_SetContiguousHostAccess(void (*observer)(void *, size_t))
++{
++    g_contiguous_host_access = observer;
++}
++void xbox_ContiguousHostAccess(void *buffer, size_t bytes)
++{
++    if (g_contiguous_host_access) g_contiguous_host_access(buffer, bytes);
++}
+--- a/src/kernel/kernel_file.c
++++ b/src/kernel/kernel_file.c
+@@ -409,6 +409,8 @@
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
++    { extern void xbox_ContiguousHostAccess(void *, size_t);
++      xbox_ContiguousHostAccess(Buffer, Length); }
+     overwrite_settle(FileHandle);
+     if (ByteOffset && ByteOffset->QuadPart >= 0) {
+         memset(&ov, 0, sizeof(ov));
+@@ -450,6 +452,8 @@
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
++    { extern void xbox_ContiguousHostAccess(void *, size_t);
++      xbox_ContiguousHostAccess(Buffer, Length); }
+     overwrite_settle(FileHandle);
+     if (ByteOffset && ByteOffset->QuadPart >= 0) {
+         memset(&ov, 0, sizeof(ov));
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -9076,6 +9076,8 @@
+     uint32_t size    = size_ptr ? BRIDGE_MEM32(size_ptr) : 0;
+     DWORD old = 0;
+ 
++    { extern void xbox_ContiguousHostAccess(void *, size_t);
++      xbox_ContiguousHostAccess(XBOX_TO_NATIVE(base_va), size); }
+     if (VirtualProtect(XBOX_TO_NATIVE(base_va), size, (DWORD)new_prot, &old)) {
+         if (old_ptr)
+             BRIDGE_MEM32(old_ptr) = (uint32_t)old;

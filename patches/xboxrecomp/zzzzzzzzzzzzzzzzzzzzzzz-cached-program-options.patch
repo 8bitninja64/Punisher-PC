@@ -1,0 +1,28 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3500,9 +3500,12 @@
+     float constants[192][4];
+     Nv2aProgramBatch raw;
+     Nv2aSurface surf; Nv2aRenderState rs; Nv2aTexture textures[4]; Nv2aBatch batch;
+-    static int no_rc=-1;
+-    /* Fog and diagnostic capture retain the independently verified CPU path. */
+-    if(!s_program_draw || s_gpu.fog_enable || s_reg[0x1E98/4] || getenv("PUNISHER_VERTEX_CAPTURE"))return 0;
++    static int no_rc=-1,capture_enabled=-1,near_clip_enabled=-1;
++    /* These options are fixed at process startup. The capture trigger file is
++     * still checked by the scalar recorder; do not poll the environment per batch. */
++    if(!s_program_draw || s_gpu.fog_enable || s_reg[0x1E98/4])return 0;
++    if(capture_enabled<0)capture_enabled=getenv("PUNISHER_VERTEX_CAPTURE")!=NULL;
++    if(capture_enabled)return 0;
+     if(s_gpu.prim!=NV_PRIM_TRIANGLES && s_gpu.prim!=NV_PRIM_TRIANGLE_STRIP && s_gpu.prim!=NV_PRIM_TRIANGLE_FAN)return 0;
+     if(n<3 || n>21844)return 0;
+     instructions=nv2a_vsh_export(program,constants);if(!instructions)return 0;
+@@ -3531,7 +3534,8 @@
+     memset(&raw,0,sizeof raw);raw.program=&program[0][0];raw.instructions=instructions;
+     raw.constants=(const float (*)[4])constants;raw.inputs=(const float (*)[16][4])inputs;raw.count=count;raw.indices=triangles;raw.vertex_count=vertices;
+     raw.scale[0]=s_gpu.aa_sx;raw.scale[1]=s_gpu.aa_sy;raw.scale[2]=constants[59][2];
+-    {const char *near_option=getenv("RECOMP_CLIP_NEAR_Z");raw.scale[3]=!(near_option&&near_option[0]=='0');}
++    if(near_clip_enabled<0){const char *near_option=getenv("RECOMP_CLIP_NEAR_Z");near_clip_enabled=!(near_option&&near_option[0]=='0');}
++    raw.scale[3]=(float)near_clip_enabled;
+     raw.legacy[0]=raw.legacy[1]=1;
+     if(tex_size_from_format(s_gpu.texs[0].color)){raw.legacy[0]=(float)s_gpu.texs[0].width;raw.legacy[1]=(float)s_gpu.texs[0].height;}
+     current_surface(&surf);

@@ -1,0 +1,68 @@
+--- a/src/kernel/nv2a_vsh_interp.c
++++ b/src/kernel/nv2a_vsh_interp.c
+@@ -587,7 +587,7 @@
+ 
+ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
+ 
+-int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
++static int vsh_run_selected(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
+ {
+     static int mode = -1;            /* 0 fields, 1 decoded, 2 both, compared */
+ 
+@@ -719,3 +719,56 @@
+     fwrite(in, sizeof(float) * NV2A_VSH_INPUTS * 4, 1, f);
+     fclose(f);
+ }
++
++/* Bounded opt-in corpus, before viewport adjustment. Context-writing programs
++ * are excluded: a record must reproduce without changing later vertices. */
++int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out) {
++    static int initialized, active;
++    static const char *prefix, *trigger;
++    static unsigned calls, total, used, hits[32];
++    static uint32_t hashes[32];
++    unsigned slot, count = 0;
++    uint32_t hash = 2166136261u;
++    int result = vsh_run_selected(in, out);
++    if (!initialized) {
++        prefix = getenv("PUNISHER_VERTEX_CAPTURE");
++        trigger = getenv("PUNISHER_VERTEX_TRIGGER");
++        initialized = 1;
++    }
++    if (!prefix || !trigger || total >= 256 || !result || s_cxt_write) return result;
++    if (!active && (++calls & 4095u) == 0) {
++        FILE *f = fopen(trigger, "rb");
++        if (f) { fclose(f); active = 1; }
++    }
++    if (!active) return result;
++    for (slot = s_start_slot; slot < NV2A_VSH_SLOTS; ++slot) {
++        unsigned j;
++        for (j = 0; j < 4; ++j) hash = (hash ^ s_program[slot][j]) * 16777619u;
++        ++count;
++        if (s_program[slot][3] & 1u) break;
++    }
++    for (slot = 0; slot < used && hashes[slot] != hash; ++slot) {}
++    if (slot == used) {
++        if (used == 32) return result;
++        hashes[used++] = hash;
++    }
++    if (hits[slot] >= 8) return result;
++    {
++        char path[1024];
++        uint32_t header[4] = {0x56534332u, s_start_slot, s_cxt_write, count};
++        FILE *f;
++        int ok;
++        snprintf(path, sizeof path, "%s%04u.bin", prefix, total);
++        f = fopen(path, "wb");
++        if (!f) { fprintf(stderr, "[VERTEX CAPTURE ERROR] open failed\n"); return result; }
++        ok = fwrite(header, sizeof header, 1, f) == 1 &&
++             fwrite(s_program, sizeof s_program, 1, f) == 1 &&
++             fwrite(s_const, sizeof s_const, 1, f) == 1 &&
++             fwrite(in, sizeof(float)*NV2A_VSH_INPUTS*4, 1, f) == 1 &&
++             fwrite(out, sizeof *out, 1, f) == 1;
++        if (fclose(f)) ok = 0;
++        if (!ok) fprintf(stderr, "[VERTEX CAPTURE ERROR] incomplete record\n");
++        else { ++hits[slot]; ++total; fprintf(stderr, "[VERTEX CAPTURE] %s program=%08x instructions=%u\n", path, hash, count); }
++    }
++    return result;
++}

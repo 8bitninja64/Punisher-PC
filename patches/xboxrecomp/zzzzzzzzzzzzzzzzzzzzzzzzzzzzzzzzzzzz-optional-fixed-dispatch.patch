@@ -1,0 +1,11 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3700,7 +3700,7 @@
+ static void raster_batch_program(void)
+ {
+     if(batch_uses_program()){if(try_program_backend())return;}
+-    else if(try_fixed_backend())return;
++    else if(s_fixed_draw && try_fixed_backend())return;
+     uint32_t i, n = s_gpu.idx_count;
+ 
+     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))

@@ -1,0 +1,68 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -781,6 +781,15 @@
+     s_gpu.clip_w = ((s_gpu.clip_raw_h >> 16) & 0xFFFF) * sx;
+     s_gpu.clip_y = (s_gpu.clip_raw_v & 0xFFFF) * sy;
+     s_gpu.clip_h = ((s_gpu.clip_raw_v >> 16) & 0xFFFF) * sy;
++}
++
++/* Startup diagnostic setting; never scan the environment or emit unbuffered
++ * progress lines on the draw hot path unless explicitly requested. */
++static int gpu_verbose(void)
++{
++    static int enabled=-1;
++    if(enabled<0)enabled=getenv("RECOMP_PB_EXEC_VERBOSE")!=NULL;
++    return enabled;
+ }
+ 
+ /* ---- Render back end (nv2a_backend.h) ------------------------------- */
+@@ -3712,7 +3721,7 @@
+     if (backend_draws())
+         backend_flush(textured, 0);
+ 
+-    if (s_gpu.tris_drawn && (s_gpu.tris_drawn % 500) == 0)
++    if (gpu_verbose() && s_gpu.tris_drawn && (s_gpu.tris_drawn % 500) == 0)
+         fprintf(stderr, "  [GPU] %u triangles rasterised\n", s_gpu.tris_drawn);
+ 
+     /* Capture the surface while the geometry is still on it.
+@@ -3778,7 +3787,7 @@
+     if (!s_gpu.prim || !s_gpu.idx_count)
+         return;
+     s_gpu.draws++;
+-    if ((s_gpu.draws % 200) == 0)
++    if (gpu_verbose() && (s_gpu.draws % 200) == 0)
+         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
+     s_gpu.verts += s_gpu.idx_count;
+ 
+@@ -3870,9 +3879,7 @@
+         }
+     }
+ 
+-    static int batch_verbose = -1;
+-    if (batch_verbose < 0) batch_verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
+-    if (batch_verbose) {
++    if (gpu_verbose()) {
+         static int shown;
+         if (shown++ < 6) {
+             fprintf(stderr, "  [GPU] prim %u, %u indices, pos attr:"
+@@ -4395,10 +4402,7 @@
+      * pitch or clip is indistinguishable from a method never arriving unless
+      * the values are visible. Cached: this runs for every method, and an
+      * uncached getenv here was a quarter of the executor's time. */
+-    static int verbose = -1;
+-    if (verbose < 0)
+-        verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
+-    if (verbose) {
++    if (gpu_verbose()) {
+         static int shown[8];
+         int slot = -1;
+         switch (method) {
+@@ -4754,7 +4758,7 @@
+         if (s_backend && s_backend->flip)
+             s_backend->flip();
+ 
+-        if (verbose) {
++        if (gpu_verbose()) {
+             static unsigned n;
+             if (n++ < 8) {
+                 fprintf(stderr, "  [GPU] flip %u: read=%u write=%u\n",

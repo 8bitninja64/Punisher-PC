@@ -1,0 +1,134 @@
+--- a/src/video/fb_present.c
++++ b/src/video/fb_present.c
+@@ -472,6 +472,8 @@
+     return 0;
+ }
+ 
++#include "display_aspect.h"
++
+ /* GDI: the frame letterboxed into the client area, like the D3D11
+  * presenter; the borders are cleared when the size changes. */
+ static void gdi_blit(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
+@@ -487,10 +489,13 @@
+         FillRect(hdc, &c, (HBRUSH)GetStockObject(BLACK_BRUSH));
+         lw = cw; lh = ch;
+     }
+-    if ((long long)cw * s_fb_height <= (long long)ch * s_fb_width) {
+-        w = cw; h = (LONG)((long long)cw * s_fb_height / s_fb_width);
+-    } else {
+-        h = ch; w = (LONG)((long long)ch * s_fb_width / s_fb_height);
++    {
++        uint32_t dw = xbox_display_width(s_fb_width, s_fb_height);
++        if ((long long)cw * s_fb_height <= (long long)ch * dw) {
++            w = cw; h = (LONG)((long long)cw * s_fb_height / dw);
++        } else {
++            h = ch; w = (LONG)((long long)ch * dw / s_fb_height);
++        }
+     }
+     SetStretchBltMode(hdc, HALFTONE);
+     SetBrushOrgEx(hdc, 0, 0, NULL);     /* HALFTONE wants it after the mode */
+@@ -544,7 +549,8 @@
+         }
+         for (;; scale--) {
+             r.left = 0; r.top = 0;
+-            r.right = (LONG)s_fb_width * scale; r.bottom = (LONG)s_fb_height * scale;
++            r.right = (LONG)xbox_display_width(s_fb_width, s_fb_height) * scale;
++            r.bottom = (LONG)s_fb_height * scale;
+             AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+             if (scale <= 1 || (r.right - r.left <= work.right - work.left
+                                && r.bottom - r.top <= work.bottom - work.top))
+--- a/src/video/fb_present_sdl.c
++++ b/src/video/fb_present_sdl.c
+@@ -48,6 +48,7 @@
+ #include "video_player.h"
+ #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
+ #include "xinput_xbox.h"
++#include "display_aspect.h"   /* RECOMP_DISPLAY_ASPECT */
+ 
+ extern ptrdiff_t xbox_GetMemoryOffset(void);
+ 
+@@ -318,7 +319,7 @@
+         window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+ 
+     win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+-                           (int)FB_W * scale, (int)FB_H * scale,
++                           (int)xbox_display_width(FB_W, FB_H) * scale, (int)FB_H * scale,
+                            window_flags);
+     ren = win ? SDL_CreateRenderer(win, -1,
+                                    vsync ? SDL_RENDERER_PRESENTVSYNC : 0)
+@@ -331,7 +332,7 @@
+         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
+         return guest_main();
+     }
+-    SDL_RenderSetLogicalSize(ren, (int)FB_W, (int)FB_H);
++    SDL_RenderSetLogicalSize(ren, (int)xbox_display_width(FB_W, FB_H), (int)FB_H);
+     {
+         SDL_RendererInfo ri;
+         if (SDL_GetRendererInfo(ren, &ri) == 0)
+@@ -448,7 +449,7 @@
+                 SDL_RenderSetScale(ren, 1.0f, 1.0f);
+                 SDL_GetRendererOutputSize(ren, &ow, &oh);
+                 overlay_busy = g_fb_sdl_overlay_draw(ren, (uint32_t)ow, (uint32_t)oh);
+-                SDL_RenderSetLogicalSize(ren, (int)FB_W, (int)FB_H);
++                SDL_RenderSetLogicalSize(ren, (int)xbox_display_width(FB_W, FB_H), (int)FB_H);
+             }
+             SDL_RenderPresent(ren);
+         }
+--- a/src/video/gpu_present.c
++++ b/src/video/gpu_present.c
+@@ -46,6 +46,8 @@
+ int  (*g_fb_overlay_wndproc)(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) = NULL;
+ static int                       s_overlay_ready;
+ 
++#include "display_aspect.h"
++
+ /* A triangle covering the viewport, from the vertex id; uv 0..1. */
+ static const char s_hlsl[] =
+     "Texture2D t : register(t0); SamplerState s : register(s0);\n"
+@@ -200,11 +202,15 @@
+                                           pixels, s_w * 4, 0);
+     ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_rtv, NULL);
+     ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_rtv, black);
+-    /* The largest rectangle of the frame's shape that fits, centred. */
+-    sx = (float)s_bw / (float)s_w;
+-    sy = (float)s_bh / (float)s_h;
+-    vp.Width = (float)s_w * (sx < sy ? sx : sy);
+-    vp.Height = (float)s_h * (sx < sy ? sx : sy);
++    /* The largest rectangle of the display shape that fits, centred
++     * (display_aspect.h: the frame's own shape unless one is configured). */
++    {
++        float dw = (float)xbox_display_width(s_w, s_h);
++        sx = (float)s_bw / dw;
++        sy = (float)s_bh / (float)s_h;
++        vp.Width = dw * (sx < sy ? sx : sy);
++        vp.Height = (float)s_h * (sx < sy ? sx : sy);
++    }
+     vp.TopLeftX = ((float)s_bw - vp.Width) * 0.5f;
+     vp.TopLeftY = ((float)s_bh - vp.Height) * 0.5f;
+     vp.MinDepth = 0; vp.MaxDepth = 1;
+--- /dev/null
++++ b/src/video/display_aspect.h
+@@ -0,0 +1,23 @@
++/* Display shape of the presented frame.
++ *
++ * RECOMP_DISPLAY_ASPECT=W:H (for example 16:9) shows the frame at that aspect
++ * ratio instead of its pixel shape: an anamorphic widescreen title renders a
++ * 640x480 frame meant to be seen at 16:9. Unset, malformed or out of range
++ * (ratios 1:2 to 4:1), the frame's own shape is kept. Returns the display
++ * width for a frame `height` rows tall. */
++#ifndef XBOX_DISPLAY_ASPECT_H
++#define XBOX_DISPLAY_ASPECT_H
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++static inline uint32_t xbox_display_width(uint32_t width, uint32_t height)
++{
++    const char *e = getenv("RECOMP_DISPLAY_ASPECT");
++    unsigned aw = 0, ah = 0;
++    if (!e || sscanf(e, "%u:%u", &aw, &ah) != 2 || !aw || !ah
++            || aw > 4u * ah || 2u * aw < ah)
++        return width;
++    return (uint32_t)(((uint64_t)height * aw + ah / 2) / ah);
++}
++#endif

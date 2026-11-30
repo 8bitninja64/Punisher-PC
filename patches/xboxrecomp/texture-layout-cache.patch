@@ -1,0 +1,83 @@
+--- a/src/d3d/d3d8_swizzle.h
++++ b/src/d3d/d3d8_swizzle.h
+@@ -147,6 +147,45 @@
+ 
+     xbox_swizzle_masks(width, height, &mask_x, &mask_y);
+     return swizzle_deposit(x, mask_x) | swizzle_deposit(y, mask_y);
++}
++
++
++/* Prepared address geometry only: texel/palette contents remain live. */
++typedef struct {
++    uint32_t low, high_mask, mask_x, mask_y;
++    unsigned shift, high_x, fast;
++} XboxSwizzleLayout;
++
++static inline void xbox_swizzle_layout(XboxSwizzleLayout *s,
++                                       uint32_t width, uint32_t height)
++{
++    s->fast = width && height && !(width & (width - 1u)) &&
++              !(height & (height - 1u)) && width <= 65536u && height <= 65536u;
++    if (s->fast) {
++        uint32_t bits = width < height ? width : height;
++        s->low = bits - 1u;
++        s->high_x = width > height;
++        s->high_mask = ((s->high_x ? width : height) - 1u) & ~s->low;
++        s->shift = 0;
++        if (bits >= 65536u) { s->shift += 16; bits >>= 16; }
++        if (bits >= 256u) { s->shift += 8; bits >>= 8; }
++        if (bits >= 16u) { s->shift += 4; bits >>= 4; }
++        if (bits >= 4u) { s->shift += 2; bits >>= 2; }
++        if (bits >= 2u) s->shift++;
++    } else {
++        xbox_swizzle_masks(width, height, &s->mask_x, &s->mask_y);
++    }
++}
++
++static inline uint32_t xbox_swizzle_prepared(const XboxSwizzleLayout *s,
++                                            uint32_t x, uint32_t y)
++{
++    if (s->fast) {
++        uint32_t high = (s->high_x ? x : y) & s->high_mask;
++        return swizzle_spread(x & s->low) | (swizzle_spread(y & s->low) << 1)
++             | (high << s->shift);
++    }
++    return swizzle_deposit(x, s->mask_x) | swizzle_deposit(y, s->mask_y);
+ }
+ 
+ 
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -276,6 +276,7 @@
+     int      border_color;              /* FORMAT: BORDER reads `border` */
+     int      cube;                      /* FORMAT: six faces, not one    */
+     int      valid;
++    XboxSwizzleLayout layout;          /* address geometry, never texel data */
+ } Texture;
+ 
+ static struct {
+@@ -416,6 +417,7 @@
+ 
+ static void tex_update_valid(Texture *t)
+ {
++    xbox_swizzle_layout(&t->layout, t->width, t->height);
+     t->valid = t->offset && t->width && t->height
+             && (tex_size_from_format(t->color) || t->pitch);
+ }
+@@ -872,6 +872,7 @@
+     s_gpu.texs[0].filter = 0;
+     s_gpu.texs[0].cube   = 0;
+     s_gpu.texs[0].valid  = 1;
++    xbox_swizzle_layout(&s_gpu.texs[0].layout, tex->width, tex->height);
+     for (y = 0; y < tex->height && ok; y++)
+         for (x = 0; x < tex->width; x++)
+             if (!sample_texture(x, y, &argb_out[(size_t)y * tex->width + x])) {
+@@ -1211,7 +1213,7 @@
+          * index for every one of them. */
+         fmt = linear_twin(fmt);
+         p = mem + base;
+-        u = swizzle_offset(u, v, t->width, t->height);
++        u = xbox_swizzle_prepared(&t->layout, u, v);
+     } else {
+         p = mem + base + (size_t)v * t->pitch;
+     }

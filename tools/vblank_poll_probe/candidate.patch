@@ -1,0 +1,30 @@
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1323,6 +1323,7 @@
+ }
+ 
+ static int s_nv2a_trace = 0;
++static int s_ack_poll_reference = 0;
+ /* The per-kick DMA_PUT line, only on an explicit RECOMP_NV2A_TRACE. The
+  * executor sets s_nv2a_trace too, and a line plus an fflush per kick is
+  * hundreds of stderr writes a second on the thread the title waits on. */
+@@ -1421,7 +1422,8 @@
+          * vblank and the DPC's read of PMC_INTR_0 took the vblank away
+          * from the DPC: no ack, no count, and the title's present at
+          * vblank slipped a frame. */
+-        if (xbox_VblankAckHeld()) {
++        if ((s_ack_poll_reference || NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0 ||
++             NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0) && xbox_VblankAckHeld()) {
+             if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
+                 mask &= ~NV2A_ACK_PMC_INTR_PCRTC;
+             else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
+@@ -3231,6 +3233,9 @@
+         g_nv2a_memory = layout_commit_at((LPVOID)nv2a_native, XBOX_NV2A_SIZE);
+         /* The pushbuffer survey rides on the same poll, so either
+          * variable arms it. */
++        s_ack_poll_reference = getenv("PUNISHER_ACK_POLL_REFERENCE") != NULL;
++        fprintf(stderr, "[NV2A POLL] vblank queries: %s\n",
++                s_ack_poll_reference ? "all-register reference" : "relevant registers only");
+         s_nv2a_trace_kicks = getenv("RECOMP_NV2A_TRACE") != NULL;
+         s_nv2a_trace = getenv("RECOMP_NV2A_TRACE") != NULL
+                     || getenv("RECOMP_PB_SCAN") != NULL

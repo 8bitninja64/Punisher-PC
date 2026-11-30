@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.25)
+project(write_watch LANGUAGES CXX)
+add_executable(write_watch main.cpp)
+target_compile_features(write_watch PRIVATE cxx_std_17)
+target_compile_definitions(write_watch PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(write_watch PRIVATE dbghelp)
+add_executable(write_watch_fixture fixture.cpp)

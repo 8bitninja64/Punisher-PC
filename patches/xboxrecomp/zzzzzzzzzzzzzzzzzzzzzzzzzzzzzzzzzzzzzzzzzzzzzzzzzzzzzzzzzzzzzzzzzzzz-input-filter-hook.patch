@@ -1,0 +1,23 @@
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -194,6 +194,11 @@
+  * happen on the main thread; so then this side only reads them. */
+ static SDL_atomic_t g_main_pump;
+ 
++/* Optional host filter on a connected pad's state, before the keyboard merge
++ * (the host's in-game menu uses it to keep its controller input from the
++ * game). NULL by default: nothing changes. */
++void (*g_xbox_input_filter)(DWORD port, XBOX_INPUT_STATE *state) = NULL;
++
+ void xbox_InputSetMainPump(int on)
+ {
+     SDL_AtomicSet(&g_main_pump, on);
+@@ -355,6 +360,8 @@
+         (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
+     SDL_UnlockJoysticks();
+ 
++    if (g_xbox_input_filter)
++        g_xbox_input_filter(dwPort, pState);
+     if (dwPort == 0)
+         keyboard_merge(pState);
+     return ERROR_SUCCESS;

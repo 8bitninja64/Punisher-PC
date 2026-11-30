@@ -1,0 +1,152 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -853,6 +853,7 @@
+ 
+ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
+ {
++    nv2a_pb_exec_flush();
+     Texture saved = s_gpu.texs[0];
+     uint32_t x, y;
+     int ok = 1;
+@@ -3075,6 +3076,46 @@
+     gpu_profile_end(1, begin);
+ }
+ 
++/* Only vertex assembly methods may share already transformed triangles.
++ * Every other method is a conservative ordering/state boundary. */
++static int raster_defer_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) enabled = getenv("RECOMP_RASTER_DEFER") != NULL;
++    if (!enabled || s_ftrace == 2) return 0;
++    /* Feedback reads can cross row ownership. Preserve per-draw completion
++     * whenever a sampled texture might overlap the current color target. */
++    uint64_t base = dma_resolve(s_gpu.color_offset);
++    uint64_t bytes = (uint64_t)s_gpu.pitch * (s_gpu.clip_y + s_gpu.clip_h);
++    if (s_swz_on)
++        bytes = ((uint64_t)1 << ((s_gpu.format >> 16) & 15)) *
++                ((uint64_t)1 << ((s_gpu.format >> 24) & 15)) * surface_bpp();
++    for (unsigned st=0;st<4;++st) {
++        const Texture *t=&s_gpu.texs[st];
++        if (!t->valid) continue;
++        if (s_gpu.rc_seen ? !((s_gpu.rc.stage_program >> (st*5)) & 31) : st!=0) continue;
++        uint64_t size=(uint64_t)t->width*t->height*4*(t->cube?6:1);
++        if ((uint64_t)t->pitch*t->height > size) size=(uint64_t)t->pitch*t->height;
++        if ((uint64_t)t->offset < base+bytes && base < (uint64_t)t->offset+size) return 0;
++    }
++    return 1;
++}
++
++static int raster_geometry_method(uint32_t method)
++{
++    return method == 0x17FC || method == 0x1800 || method == 0x1808 ||
++           method == 0x1810 || method == 0x1818 ||
++           (method >= 0x1720 && method < 0x17A0) ||
++           (method >= 0x1500 && method < 0x150C) ||
++           (method >= 0x1518 && method < 0x1528) ||
++           (method >= 0x1880 && method < 0x1B00);
++}
++
++void nv2a_pb_exec_flush(void)
++{
++    if (s_xfq_n) xf_queue_flush();
++}
++
+ static void xf_queue_push(const XfTri *T)
+ {
+     XfQueued *q;
+@@ -3522,8 +3563,8 @@
+     default:
+         break;
+     }
+-    /* The batch's triangles, all at once (see xf_queue_push). */
+-    xf_queue_flush();
++    /* Compatible batches may share the owned triangle queue. */
++    if (!raster_defer_enabled()) xf_queue_flush();
+     if (backend_draws())
+         backend_flush(!s_xf_no_tex);
+ }
+@@ -3540,6 +3581,7 @@
+         raster_batch_program();
+         return;
+     }
++    nv2a_pb_exec_flush(); /* Direct screen-space writes must follow queued work. */
+     if (!batch_is_screen_space()) {
+         s_gpu.batches_untransformed++;
+         return;
+@@ -4256,6 +4298,7 @@
+ 
+ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+ {
++    if (subch != 0 || !raster_geometry_method(method)) nv2a_pb_exec_flush();
+     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
+      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
+      * held 0xFF000000 at times, which put the write outside guest memory). */
+@@ -4943,6 +4986,7 @@
+ 
+ void nv2a_pb_exec_report(void)
+ {
++    nv2a_pb_exec_flush();
+     peek_addresses();
+     peek_chain();
+     if (getenv("RECOMP_FIND_NAN")) {
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -117,6 +117,9 @@
+  * Returns 0 if the format is not supported. */
+ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
+ 
++/* Complete queued raster work before publishing queue completion/readback. */
++void nv2a_pb_exec_flush(void);
++
+ /* Where BACK_END_WRITE_SEMAPHORE_RELEASE (0x1D70) values land: the guest VA
+  * of the semaphore the title reads GPU progress from (for XDK D3D, the
+  * pointer at device+0x30). The executor writes each release there once it
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -455,6 +455,10 @@
+         unknown++;
+     }
+ 
++    if (s_exec_enabled) {
++        extern void nv2a_pb_exec_flush(void);
++        nv2a_pb_exec_flush();
++    }
+     if (get_reg) {                            /* what the poll thread writes too */
+         *get_reg = s_get;
+         s_pub = s_get;
+@@ -575,6 +579,10 @@
+         nv2a_pb_exec_walk_begin();      /* the flip hold's vblank */
+     }
+     words = pb_walk_segment(start_va, end_va, 0, &jumps, &unknown);
++    if (s_exec_enabled) {
++        extern void nv2a_pb_exec_flush(void);
++        nv2a_pb_exec_flush();
++    }
+ 
+     s_tot_words += words;
+     s_tot_unknown += unknown;
+--- a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
++++ b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
+@@ -57,6 +57,12 @@
+ {
+     (void)method; (void)param;
+     return 0;
++}
++static unsigned s_flushes;
++static int s_flushed_seen;
++static uint32_t s_flush_get;
++void nv2a_pb_exec_flush(void) {
++    s_flushes++; s_flushed_seen=s_n; s_flush_get=s_get_reg;
+ }
+ void nv2a_pb_exec_report(void) {}
+ void xbox_Nv2aAckBusyBits(void) {}
+@@ -259,6 +265,8 @@
+         CHECK(s_get_reg == 0x1018);
+     }
+ 
++    CHECK(s_flushes > 0 && s_flushed_seen == s_n);
++    CHECK(s_flush_get != 0x1018); /* drain before final GET publication */
+     if (!s_fail)
+         printf("nv2a pushbuffer walk: ok\n");
+     return s_fail;

@@ -1,0 +1,10 @@
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -2846,6 +2846,7 @@
+     if (!freq.QuadPart && !QueryPerformanceFrequency(&freq))
+         return (long long)GetTickCount64();
+     QueryPerformanceCounter(&now);
++    if (freq.QuadPart == 10000000) return now.QuadPart / 10000;
+     return (long long)(now.QuadPart / freq.QuadPart) * 1000
+            + (long long)(now.QuadPart % freq.QuadPart) * 1000 / freq.QuadPart;
+ }

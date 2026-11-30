@@ -1,0 +1,83 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3546,6 +3546,38 @@
+         raster_xf_triangle(&p0[0], &p0[i], &p0[i + 1]);
+ }
+ 
++/* One aliased line segment as a quad one pixel across its minor axis, the
++ * usual approximation of the diamond-exit rule: a line along a row covers
++ * that row's pixel centres and no others. Titles draw such lines along a
++ * render-to-texture's border to blank the texels a clamped lookup repeats
++ * (The Punisher's projected shadows); dropping them leaves stale edges. */
++static void raster_xf_line(const Nv2aVshOutput *a, const Nv2aVshOutput *b)
++{
++    Nv2aVshOutput q[4];
++    float dx = b->pos[0] - a->pos[0], dy = b->pos[1] - a->pos[1];
++    int axis = (dx < 0 ? -dx : dx) >= (dy < 0 ? -dy : dy) ? 1 : 0, i;
++
++    if (dx != dx || dy != dy || dx - dx != 0.0f || dy - dy != 0.0f)
++        return;
++    q[0] = *a; q[1] = *a; q[2] = *b; q[3] = *b;
++    for (i = 0; i < 4; i++)
++        q[i].pos[axis] += (i == 0 || i == 3) ? -0.5f : 0.5f;
++    raster_xf_clipped(&q[0], &q[1], &q[2]);
++    raster_xf_clipped(&q[0], &q[2], &q[3]);
++}
++
++/* RECOMP_DRAW_LINES=0 (rollback): drop line primitives as before. */
++static int prim_is_line(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char *e = getenv("RECOMP_DRAW_LINES");
++        enabled = !(e && e[0] == '0');
++    }
++    return enabled && (s_gpu.prim == NV_PRIM_LINES ||
++           s_gpu.prim == NV_PRIM_LINE_LOOP || s_gpu.prim == NV_PRIM_LINE_STRIP);
++}
++
+ /* About 7 MB, so allocated by the first batch that transforms rather than
+  * carried in every build that never turns the executor on. */
+ static Nv2aVshOutput *s_xf;
+@@ -4147,13 +4179,31 @@
+             raster_xf_clipped(&s_xf[i], &s_xf[i+3], &s_xf[i+2]);
+         }
+         break;
++    case NV_PRIM_LINES:
++        for (i = 0; prim_is_line() && i + 1 < n; i += 2)
++            raster_xf_line(&s_xf[i], &s_xf[i+1]);
++        break;
++    case NV_PRIM_LINE_STRIP:
++    case NV_PRIM_LINE_LOOP:
++        if (!prim_is_line())
++            break;
++        for (i = 0; i + 1 < n; i++)
++            raster_xf_line(&s_xf[i], &s_xf[i+1]);
++        if (s_gpu.prim == NV_PRIM_LINE_LOOP && n > 2)
++            raster_xf_line(&s_xf[n-1], &s_xf[0]);
++        break;
+     default:
+         break;
+     }
+     /* Compatible batches may share the owned triangle queue. */
+     if (!raster_defer_enabled()) xf_queue_flush();
+-    if (backend_draws())
++    if (backend_draws()) {
++        /* Culling applies to polygons only; a line's quads have no facing. */
++        uint32_t cull = s_reg[0x0308 / 4];
++        if (prim_is_line()) s_reg[0x0308 / 4] = 0;
+         backend_flush(!s_xf_no_tex, 1);
++        s_reg[0x0308 / 4] = cull;
++    }
+ }
+ 
+ static void raster_batch(void)
+@@ -4162,7 +4212,7 @@
+     uint32_t before = s_gpu.tris_drawn;
+     int textured = 0;
+ 
+-    if (s_gpu.idx_count < 3)
++    if (s_gpu.idx_count < (prim_is_line() ? 2u : 3u))
+         return;
+     if (batch_uses_program() || batch_is_ffp()) {
+         raster_batch_program();

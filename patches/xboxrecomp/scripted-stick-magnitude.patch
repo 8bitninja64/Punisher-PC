@@ -1,0 +1,62 @@
+--- a/src/usb/usb_gamepad.c
++++ b/src/usb/usb_gamepad.c
+@@ -294,7 +294,10 @@
+  *
+  * Buttons: up down left right start back lthumb rthumb (the digital byte),
+  * a b x y black white lt rt (the analog bytes, reported fully pressed), and
+- * lleft lright lup ldown / rleft rright rup rdown (a stick at full throw).
++ * lleft lright lup ldown / rleft rright rup rdown (full throw by default).
++ * An optional percentage after the hold scales all sticks in that step:
++ * live "lup:1000:25" or timed "5000:lup:1000:25" uses 25% for one second.
++ * Values outside 0..100 reject the step rather than applying full deflection.
+  * Every entry is printed as it fires, so a run log says what was pressed when.
+  *
+  * RECOMP_PAD_LIVE=<file> is the same thing driven while the title runs: each
+@@ -315,6 +318,7 @@
+     uint8_t pad;             /* which controller: "p2-a" is pad 1 */
+     uint8_t stick;           /* full deflection: 1 L-left 2 L-right 4 L-up
+                                 8 L-down, then the same four for the right */
++    uint16_t stick_magnitude;
+     int announced;
+ } PadStep;
+ 
+@@ -378,6 +382,7 @@
+             break;
+         memset(&st, 0, sizeof st);
+         st.hold_ms = 150;
++        st.stick_magnitude = 32767;
+         st.at_ms = strtoul(p, &end, 0);
+         if (end == p || *end != ':') {
+             fprintf(stderr, "  PAD: script entry without <ms>: at \"%.20s\"\n", p);
+@@ -399,9 +404,20 @@
+                 break;
+             b++;
+         }
+-        if (*b == ':')
++        int valid=1;
++        if (*b == ':') {
+             st.hold_ms = strtoul(b + 1, (char **)&b, 0);
+-        s_script[s_script_len++] = st;
++            if (*b == ':') {
++                const char *start=b+1;char *tail;
++                unsigned long percent=strtoul(start,&tail,10);
++                valid=tail!=start && percent<=100 && (!*tail || strchr(",\r\n \t",*tail));
++                if(valid)st.stick_magnitude=(uint16_t)(32767u*percent/100u);
++                else fprintf(stderr,"  PAD: invalid stick percentage; step ignored\n");
++                b=tail;
++                if(!valid)while(*b && !strchr(",\r\n",*b))b++;
++            }
++        }
++        if(valid)s_script[s_script_len++] = st;
+         p = b;
+     }
+ }
+@@ -540,7 +556,7 @@
+                 out[4 + j] = 0xFF;
+         if (st->stick) {
+             /* Axes at 12..19: LX LY RX RY, signed 16-bit, up positive. */
+-            static const int16_t full = 32767;
++            const int16_t full = (int16_t)st->stick_magnitude;
+             int16_t ax[4];
+             memcpy(ax, &out[12], sizeof ax);
+             if (st->stick & 0x01) ax[0] = (int16_t)-full;

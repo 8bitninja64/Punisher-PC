@@ -1,0 +1,35 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3495,11 +3495,30 @@
+         return;
+     unsigned transform_kind=batch_uses_program()?2:3;
+     uint64_t transform_begin=gpu_profile_begin();
+-    for (i = 0; i < n; i++)
+-        if (!transform_vertex(s_gpu.idx[i], &s_xf[i])) {
++    /* Attributes and transform state are immutable within this batch. Reuse
++     * repeated indices only when programs cannot write their constant file.
++     * Slots refer to this batch's outputs, never a previous draw's vertices. */
++    uint32_t cache_index[256], cache_slot[256];
++    static int cache_enabled = -1;
++    if (cache_enabled < 0) {
++        const char *option = getenv("RECOMP_XF_CACHE");
++        cache_enabled = !(option && option[0] == '0');
++    }
++    int use_cache = cache_enabled && n >= 6 &&
++        (!batch_uses_program() || !s_reg[0x1E98 / 4]);
++    if (use_cache) memset(cache_slot, 0xFF, sizeof cache_slot);
++    for (i = 0; i < n; i++) {
++        uint32_t index = s_gpu.idx[i], hash = index & 255u;
++        if (use_cache && cache_slot[hash] != UINT32_MAX && cache_index[hash] == index) {
++            s_xf[i] = s_xf[cache_slot[hash]];
++            continue;
++        }
++        if (!transform_vertex(index, &s_xf[i])) {
+             gpu_profile_end(transform_kind,transform_begin);
+             return;                                    /* no program loaded */
+         }
++        if (use_cache) { cache_index[hash] = index; cache_slot[hash] = i; }
++    }
+     gpu_profile_end(transform_kind,transform_begin);
+     xf_set_viewport();
+     {

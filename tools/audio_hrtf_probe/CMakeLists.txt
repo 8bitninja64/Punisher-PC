@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.25)
+project(audio_hrtf_probe LANGUAGES C)
+set(ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
+add_executable(audio_hrtf_probe main.c)
+target_include_directories(audio_hrtf_probe PRIVATE "${ROOT}/src" "${ROOT}/external/xboxrecomp/src" "${ROOT}/external/xboxrecomp/src/apu")
+target_compile_definitions(audio_hrtf_probe PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
+target_compile_options(audio_hrtf_probe PRIVATE /O2 /Ob2 /fp:precise)

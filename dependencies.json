@@ -1,0 +1,62 @@
+{
+  "fatx-reference": {
+    "url": "https://github.com/XboxDev/fatx.git",
+    "commit": "c83ba2340bd2805d1832bf2071e51ebe6b99e723",
+    "use": "Isolated FATX reference disk preparation through pyfatx; not linked into the native game"
+  },
+  "dsp56300": {
+    "url": "https://github.com/xemu-project/dsp56300.git",
+    "commit": "bde7c233a447d32d558c48cb4438e1425fe0bbcc",
+    "tag": "v0.1.3",
+    "windows_archive_sha256": "ff031c6daf89f4c2c78a5943920bf483b044e8ec805feaf1efe32c80f991b09c",
+    "linux_archive_sha256": "04aff4e070913205a7913d8d8a6076f99150c347d21df584b76b436ed5170fc8"
+  },
+  "xemu-reference": {
+    "url": "https://github.com/xemu-project/xemu.git",
+    "commit": "aa54c34cae1c09410d74c69a44210a9867fe2d16"
+  },
+  "imgui": {
+    "url": "https://github.com/ocornut/imgui.git",
+    "commit": "8199457a7d9e453f8d3d9cadc14683fb54a858b5"
+  },
+  "xboxrecomp": {
+    "url": "https://github.com/sp00nznet/xboxrecomp.git",
+    "commit": "343b6d8901723b37ce568b2418c5df4e1fe1d223"
+  },
+  "XboxXBERecomp": {
+    "url": "https://github.com/TGP482/XboxXBERecomp.git",
+    "commit": "cc9edda3a821a4204dc28783f429b88a27ade4f9"
+  },
+  "BLACK-XBERecomp": {
+    "url": "https://github.com/TGP482/BLACK-XBERecomp.git",
+    "commit": "10b8464fa06ebd6e54e814b250e9e3554a48ef1c"
+  },
+  "SCDA-XBERecomp": {
+    "url": "https://github.com/TGP482/SCDA-XBERecomp.git",
+    "commit": "86686d585292ffd56d436d29734ca1da4570275a"
+  },
+  "doaxvb-re": {
+    "url": "https://github.com/NoRain211/doaxvb-re.git",
+    "commit": "edd2a3822152e64c127367f6cfca9a8bf890cc3f"
+  },
+  "DefJamFFNY-recomp": {
+    "url": "https://github.com/vyanhursky/DefJamFFNY-recomp.git",
+    "commit": "a5479de7c62c4cf2801a006b56a3b30398475b37"
+  },
+  "burnout3": {
+    "url": "https://github.com/sp00nznet/burnout3.git",
+    "commit": "3c85ed7777886f4a8f805cb243b123b1b82cf375"
+  },
+  "ghidra-xbe": {
+    "url": "https://github.com/XboxDev/ghidra-xbe.git",
+    "commit": "b5171ca6aa1b9cf5267f81bc33356e785013fffe"
+  },
+  "XbSymbolDatabase": {
+    "url": "https://github.com/Cxbx-Reloaded/XbSymbolDatabase.git",
+    "commit": "20eced544726f5558c5a408458f38a086cc4e543"
+  },
+  "extract-xiso": {
+    "url": "https://github.com/XboxDev/extract-xiso.git",
+    "commit": "3f5b62cfe68f000b0e3c8a30104973f3a297948e"
+  }
+}

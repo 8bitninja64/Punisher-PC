@@ -1,0 +1,64 @@
+--- a/src/video/gpu_present.h
++++ b/src/video/gpu_present.h
+@@ -12,5 +12,16 @@
+ int  gpu_present_frame(const uint32_t *pixels);
+ int  gpu_present_active(void);
+ void gpu_present_shutdown(void);
++
++/* Optional overlay (an in-game menu, say) on the D3D11 present path. All
++ * NULL by default; called on the window thread. init runs once, before the
++ * first overlay draw, with the window, ID3D11Device* and ID3D11DeviceContext*;
++ * draw runs after the frame is drawn and before Present, with the back
++ * buffer's ID3D11RenderTargetView* bound; wndproc sees each window message
++ * first and returns nonzero to consume it (the game then never sees that
++ * key; WM_CLOSE/WM_DESTROY are never offered). The GDI path has no overlay. */
++extern void (*g_fb_overlay_init)(HWND hwnd, void *device, void *context);
++extern void (*g_fb_overlay_draw)(void *render_target, uint32_t width, uint32_t height);
++extern int  (*g_fb_overlay_wndproc)(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+ #endif
+ #endif
+--- a/src/video/gpu_present.c
++++ b/src/video/gpu_present.c
+@@ -40,6 +40,12 @@
+ static uint32_t                  s_bw, s_bh;    /* back buffer (client) size */
+ static int                       s_vsync = 1;
+ 
++/* See gpu_present.h. NULL by default. */
++void (*g_fb_overlay_init)(HWND hwnd, void *device, void *context) = NULL;
++void (*g_fb_overlay_draw)(void *render_target, uint32_t width, uint32_t height) = NULL;
++int  (*g_fb_overlay_wndproc)(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) = NULL;
++static int                       s_overlay_ready;
++
+ /* A triangle covering the viewport, from the vertex id; uv 0..1. */
+ static const char s_hlsl[] =
+     "Texture2D t : register(t0); SamplerState s : register(s0);\n"
+@@ -210,6 +216,14 @@
+     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &s_srv);
+     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp);
+     ID3D11DeviceContext_Draw(s_ctx, 3, 0);
++    if (g_fb_overlay_draw) {
++        if (!s_overlay_ready && g_fb_overlay_init) {
++            g_fb_overlay_init(s_hwnd, s_dev, s_ctx);
++            s_overlay_ready = 1;
++        }
++        if (s_overlay_ready || !g_fb_overlay_init)
++            g_fb_overlay_draw(s_rtv, s_bw, s_bh);
++    }
+     /* Paced only when Present waited for the vblank: with RECOMP_PRESENT_VSYNC=0
+      * the caller keeps its own 16 ms sleep instead of spinning a core. */
+     return IDXGISwapChain_Present(s_chain, (UINT)s_vsync, 0) == S_OK && s_vsync;
+--- a/src/video/fb_present.c
++++ b/src/video/fb_present.c
+@@ -283,6 +283,12 @@
+ 
+ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+ {
++    /* An overlay (gpu_present.h) may take a message first: while an in-game
++     * menu is open its keys must not reach the game. Closing the window is
++     * never offered to it. */
++    if (g_fb_overlay_wndproc && m != WM_CLOSE && m != WM_DESTROY
++            && g_fb_overlay_wndproc(h, m, w, l))
++        return 0;
+     /* First press only (bit 30: the key was already down), and with Alt held
+      * (bit 29) for Enter; neither reaches the key table. */
+     if ((m == WM_SYSKEYDOWN && w == VK_RETURN && (l & (1 << 29)) && !(l & (1 << 30)))

@@ -1,0 +1,72 @@
+# Release and build model, following Tenchu Z (plan, 2026-11-30)
+
+User request (2026-11-30): "examine how Tenchu Z does its builds and replicate as much as
+possible". Standing rule: both builds as easy as possible to recompile.
+
+## How Tenchu Z does it (TenchuZ_Recomp, read at 4b9f443)
+
+| Piece | Tenchu Z | Punisher today |
+|---|---|---|
+| What players download | `TenchuZ-windows-x64.zip` (about 4 MB) / `TenchuZ-linux-x64.tar.xz`: runtime only, no game code or data | nothing: players clone and run `setup_from_iso.py` |
+| Player prerequisites | none on Windows (embedded Python and Zig are bundled); Linux: `python3` only (Zig bundled), glibc 2.35+, Vulkan 1.3 | Git, CMake, Python 3.12 + capstone, Visual Studio 2022 (Windows); compilers and dev packages (Linux) |
+| Game code | a separate module, `tenchu_game.dll` / `.so`, translated from the player's disc on first start; the executable contains none (`runtime/guest/module_abi.h`, modeled on Blitz 2003) | linked statically into `punisher_probe.exe` / `punisher_linux` |
+| First start | the runtime asks for the ISO (file chooser), confirms, runs `tools/make_module.ps1` / `.sh`: translate (`recompile.py`) and compile (`compile_module.py`, bundled Zig), with progress and a `build.log` | n/a |
+| Disc | read in place, path remembered in `TenchuZ.ini` | extracted to `private/extracted` |
+| User data | `%APPDATA%\TenchuZRecomp`, `~/.local/share/TenchuZRecomp`; portable mode with `portable.txt` | `private/play` in the checkout |
+| Developer build | one command: `tools/build.ps1 -Iso ...`, `tools/build_linux.sh ...`; `-SkipRecomp` builds the runtime without a disc | `setup_from_iso.py` (one command) |
+| Linux dependencies | `tools/install_linux_deps.sh` (Ubuntu), `setup_linux_deps.sh` builds pinned vkd3d/SDL3/DXVK/FFmpeg | `setup_dxvk_deps.sh` + install hints (done) |
+| Release packaging | `tools/package.ps1 -Zip`, `tools/package_linux.sh`: refuse anything derived from the game; Linux built in an Ubuntu 22.04 container (`build_linux_release.sh`) for glibc 2.35, with a trimmed Zig | none |
+| CI | GitHub Actions: build runtime without a disc, package, regression checks, standalone setup check; tags publish releases | none (and no remote: publishing needs the user's explicit OK) |
+| Updates | F1 > Update: checks GitHub, verifies SHA-256, installs, recompiles the module if needed | none |
+
+## Why it fits here
+
+Measured on the Linux objects (2026-11-30), the boundary between generated code and runtime is
+small:
+- **Generated code needs 84 symbols from outside.** These are:
+  - the CPU register globals (`g_eax` ... `g_xmm7`, x87 and MMX state, `g_xbox_mem_offset`);
+  - about 12 runtime functions: `recomp_lookup_kernel`, `recomp_lookup_manual`,
+    `recomp_unimpl`, `recomp_guest_longjmp`, `recomp_setjmp_slot`, `recomp_debug_service`,
+    the indirect-call logs, and `xbox_PortIn/Out`, `Cpuid`, `ReadTimeStampCounter`,
+    `CpuSetInterruptFlag`;
+  - 10 hand-written overrides and entry hooks (`sub_002921A6`, `sub_00194970_enter`, ...);
+  - libm.
+- **The runtime needs 11 symbols from generated code:** `recomp_dispatch_init`, `recomp_lookup`,
+  `xbe_entry_point`, and a few generated bodies that hooks call (`sub_*_gen`, `sub_00321950`,
+  `sub_000B8D70`).
+- **The generated code is portable C.** gcc already builds it on Linux, so Zig (clang) can
+  compile it on both platforms.
+
+The hard part is the registers. They are thread-local globals (`RECOMP_TLS`), and 21 runtime
+files use them. In a DLL they have to live in the module, which is fastest for game code. The
+runtime then reaches them through a per-thread pointer that the module hands out. This needs a
+framework patch to the recomp_types template and to the runtime headers.
+
+## Phases
+
+A. **Game module.** Build the generated code (and the generated dispatch) as
+   `punisher_game.dll` / `.so` with a small versioned ABI (`src/module_abi.h`):
+   - the runtime passes a table of the functions above;
+   - the module returns dispatch, lookup, entry and the wrapped bodies;
+   - the registers move into one module-owned thread-local block.
+
+   Both platforms, same ABI. Gate (pre-declared, as usual): bit-identical behaviour (decode
+   verify, a mission run with 0 faults, ctest) and an AB/BA frame-time check against the
+   static build. The static build stays as the rollback until it passes.
+B. **First-start pipeline.** The runtime finds no module, asks for the ISO (Windows file
+   dialog; Linux zenity/kdialog or the path as an argument), and runs `tools/make_module`:
+   - reads `default.xbe` from the ISO in place;
+   - runs the pinned generator with the project's patches and capstone;
+   - compiles with the bundled Zig, with progress and a log.
+
+   Disc data is read from the ISO in place where the kernel allows; extraction otherwise.
+C. **Packaging.**
+   - `tools/package.ps1` / `package_linux.sh`: runtime, GP-JIT, SDL2, overlay recipe
+     (built from the disc on first start), licenses, embedded Python with capstone (Windows),
+     trimmed Zig.
+   - The scripts refuse any game-derived file. Linux is built in an Ubuntu 22.04 container.
+   - User data goes in `%APPDATA%` / XDG, with portable mode.
+D. **CI workflow file** (written, not pushed: there is no remote, and publishing needs the
+   user's OK), version stamping, and later the F1 > Update.
+
+Each phase is committed only when verified on both platforms.

@@ -1,0 +1,156 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3559,6 +3559,57 @@
+  * has passed the same whole-batch rejection as ffp_vertex. Unknown/nonfinite
+  * data and unsupported state keep the existing CPU route. */
+ static int fixed_epoch_mode=-1;
++/* PUNISHER_DECODE_FAST=1: exact cheaper forms of the per-draw and per-vertex
++ * work below (decode_hot_paths); PUNISHER_DECODE_VERIFY=1 also runs the
++ * reference forms and stops on any difference. Unset: the reference forms. */
++static int s_decode_mode=-1; /* 0 reference, 1 fast, 2 fast + verify */
++static int decode_mode(void) {
++    if(s_decode_mode<0){const char *fast=getenv("PUNISHER_DECODE_FAST"),*verify=getenv("PUNISHER_DECODE_VERIFY");
++        s_decode_mode=(verify&&verify[0]=='1')?2:(fast&&fast[0]=='1')?1:0;
++        fprintf(stderr,"[DECODE FAST] mode=%d\n",s_decode_mode);}
++    return s_decode_mode;
++}
++static void decode_mismatch(const char *what) {
++    fprintf(stderr,"[STOP] decode fast-path mismatch: %s\n",what);fflush(stderr);exit(92);
++}
++/* Are all `count` floats finite? MSVC's C isfinite calls the CRT's fpclassify
++ * per component; the bit test (exponent not all ones) is exact for every
++ * float bit pattern. */
++static int batch_finite(const float *values, unsigned count) {
++    int mode=decode_mode(),reference=1,fast;uint32_t bad=0;
++    if(mode!=1)for(unsigned k=0;k<count;++k)if(!isfinite(values[k])){reference=0;break;}
++    if(!mode)return reference;
++    for(unsigned k=0;k<count;++k){uint32_t bits;memcpy(&bits,&values[k],4);bad|=(bits&0x7F800000u)==0x7F800000u;}
++    fast=!bad;
++    if(mode==2&&fast!=reference)decode_mismatch("finite test");
++    return fast;
++}
++/* Triangle list for the current primitive; returns the index count. The
++ * primitive and winding option are immutable within a batch, so the fast
++ * form decides them once. */
++static uint32_t batch_triangles(const uint32_t *stream, uint32_t n, uint32_t *triangles) {
++    int mode=decode_mode();uint32_t count=0;
++    if(mode!=1)for(uint32_t i=0;i+2<n;i+=(s_gpu.prim==NV_PRIM_TRIANGLES?3:1)) {
++        uint32_t slots[3]={i,i+1,i+2};
++        if(s_gpu.prim==NV_PRIM_TRIANGLE_FAN){slots[0]=0;slots[1]=i+1;}
++        if(s_gpu.prim==NV_PRIM_TRIANGLE_STRIP && (i&1) && strip_alt_winding()){slots[0]=i+1;slots[1]=i;}
++        for(unsigned k=0;k<3;++k)triangles[count++]=stream[slots[k]];
++    }
++    if(!mode)return count;
++    {static uint32_t check[65532];uint32_t reference=count,*out=mode==2?check:triangles;
++     const uint32_t step=s_gpu.prim==NV_PRIM_TRIANGLES?3:1;const int fan=s_gpu.prim==NV_PRIM_TRIANGLE_FAN;
++     const int alternate=s_gpu.prim==NV_PRIM_TRIANGLE_STRIP && strip_alt_winding();
++     count=0;
++     for(uint32_t i=0;i+2<n;i+=step) {
++        uint32_t a=i,b=i+1;
++        if(fan){a=0;b=i+1;}
++        if(alternate && (i&1)){a=i+1;b=i;}
++        out[count++]=stream[a];out[count++]=stream[b];out[count++]=stream[i+2];
++     }
++     if(mode==2&&(count!=reference||memcmp(check,triangles,count*4u)))decode_mismatch("triangle list");}
++    return count;
++}
++
+ static int try_fixed_backend(void) {
+     if(fixed_epoch_mode<0){const char *option=getenv("PUNISHER_FIXED_INDEX_EPOCH");fixed_epoch_mode=option&&option[0]=='1';
+         fprintf(stderr,"[FIXED INDEX EPOCH] enabled=%d\n",fixed_epoch_mode);}
+@@ -3596,7 +3647,7 @@
+         static int state_valid,last_flip=-1;int flip=ffp_flip_normals();const float *offset=nv2a_vsh_constant(59);
+         if(fixed_state_dirty||memcmp(last_composite,s_gpu.composite,64)||memcmp(last_offset,offset,16)||last_aa[0]!=s_gpu.aa_sx||last_aa[1]!=s_gpu.aa_sy||last_flip!=flip){
+             nv2a_fixed_state(state_cache,s_reg,s_gpu.composite,offset,s_gpu.aa_sx,s_gpu.aa_sy,flip);state_valid=1;
+-            for(unsigned row=0;row<NV2A_FIXED_CONSTANTS;++row)if(row!=6)for(unsigned k=0;k<4;++k)if(!isfinite(state_cache[row][k]))state_valid=0;
++            for(unsigned row=0;row<NV2A_FIXED_CONSTANTS;++row)if(row!=6&&!batch_finite(state_cache[row],4))state_valid=0;
+             memcpy(last_composite,s_gpu.composite,64);memcpy(last_offset,offset,16);last_aa[0]=s_gpu.aa_sx;last_aa[1]=s_gpu.aa_sy;last_flip=flip;fixed_state_dirty=0;
+         }
+         {static int verify=-1;if(verify<0)verify=getenv("PUNISHER_FIXED_STATE_CACHE_TEST")!=NULL;
+@@ -3605,27 +3656,25 @@
+         if(!state_valid)return 0;memcpy(constants,state_cache,sizeof state_cache);
+     }
+     if(!inputs)inputs=malloc(21844u*sizeof *inputs);if(!inputs)return 0;
++    /* Attribute selection is immutable within a batch; the fast form hoists it. */
++    const int fast_attrs=decode_mode()!=0;
++    const VertexAttr *hoisted_color=fast_attrs?color_attr():NULL,*hoisted_texcoord=fast_attrs?texcoord_attr():NULL;
+     for(uint32_t vertex=0;vertex<vertices;++vertex){uint32_t index=vertex_indices[vertex];
++        const VertexAttr *color=fast_attrs?hoisted_color:color_attr(),*texcoord=fast_attrs?hoisted_texcoord:texcoord_attr();
++        if(s_decode_mode==2&&(color!=color_attr()||texcoord!=texcoord_attr()))decode_mismatch("attribute selection");
+         float (*v)[4]=inputs[vertex];float position[4];uint32_t flags=1;
+         if(!fetch_attr(&s_gpu.attr[0],index,position))return 1; /* entire batch rejected */
+         if(s_gpu.attr[1].size)fetch_attr(&s_gpu.attr[1],index,v[1]);else memcpy(v[1],s_gpu.imm_attr[1],16);
+         if(fetch_attr(&s_gpu.attr[2],index,v[2]))flags|=4;
+-        if(fetch_attr(color_attr(),index,v[3]))flags|=8;
+-        fetch_attr(texcoord_attr(),index,v[4]);
++        if(fetch_attr(color,index,v[3]))flags|=8;
++        fetch_attr(texcoord,index,v[4]);
+         for(unsigned st=1;st<4;++st)fetch_attr(&s_gpu.attr[9+st],index,v[4+st]);
+-        for(unsigned k=0;k<4;++k)if(!isfinite(position[k]))return 0;
+-        for(unsigned lane=1;lane<8;++lane)for(unsigned k=0;k<4;++k)if(!isfinite(v[lane][k]))return 0;
++        if(!batch_finite(position,4)||!batch_finite(v[1],28))return 0; /* lanes 1..7 */
+         if(!nv2a_fixed_prepare(mode,(const float *)&s_reg[0x0480/4],s_gpu.composite,position,v[1],v[0],&v[2][3]))return 1;
+-        for(unsigned k=0;k<4;++k)if(!isfinite(v[0][k]))return 0;
+-        if(!isfinite(v[2][3]))return 0;
++        if(!batch_finite(v[0],4)||!batch_finite(&v[2][3],1))return 0;
+         memset(v[8],0,16);memcpy(v[8],&flags,4);
+     }
+-    for(uint32_t i=0;i+2<n;i+=(s_gpu.prim==NV_PRIM_TRIANGLES?3:1)) {
+-        uint32_t slots[3]={i,i+1,i+2};
+-        if(s_gpu.prim==NV_PRIM_TRIANGLE_FAN){slots[0]=0;slots[1]=i+1;}
+-        if(s_gpu.prim==NV_PRIM_TRIANGLE_STRIP && (i&1) && strip_alt_winding()){slots[0]=i+1;slots[1]=i;}
+-        for(unsigned k=0;k<3;++k)triangles[count++]=stream[slots[k]];
+-    }
++    count=batch_triangles(stream,n,triangles);
+     memset(&raw,0,sizeof raw);raw.constants=(const float (*)[4])constants;
+     raw.inputs=(const float (*)[9][4])inputs;raw.count=count;raw.indices=triangles;raw.vertex_count=vertices;
+     raw.scale[0]=raw.scale[1]=1;raw.scale[2]=constants[4][2];
+@@ -3677,7 +3726,8 @@
+ static int try_program_backend(void) {
+     static float (*inputs)[16][4];
+     static uint32_t stream[21844],triangles[65532];
+-    uint32_t cache_index[4096],cache_slot[4096],vertices=0,used_inputs=0;
++    static uint32_t cache_index[4096],cache_slot[4096],cache_tag[4096],cache_epoch;
++    uint32_t vertices=0,used_inputs=0;
+     unsigned attributes[16],attribute_count=0,compact=0;
+     uint32_t program[136][4], instructions, count=0, n=s_gpu.idx_count;
+     float constants[192][4];
+@@ -3708,10 +3758,15 @@
+         &&s_gpu.attr[0].type==2&&s_gpu.attr[0].size==3&&s_gpu.attr[0].stride
+         &&s_gpu.attr[1].type==0&&s_gpu.attr[1].size==4&&s_gpu.attr[1].stride
+         &&s_gpu.attr[2].type==2&&s_gpu.attr[2].size==2&&s_gpu.attr[2].stride;
+-    memset(cache_slot,0xFF,sizeof cache_slot);
++    /* Fast form: a slot is valid only when tagged with this batch's epoch,
++     * instead of clearing every slot per draw. Same first-occurrence order. */
++    const int tagged=decode_mode()!=0;
++    if(tagged){if(++cache_epoch==0){memset(cache_tag,0,sizeof cache_tag);cache_epoch=1;}}
++    else memset(cache_slot,0xFF,sizeof cache_slot);
+     for(uint32_t i=0;i<n;++i) {
+         uint32_t index=s_gpu.idx[i],hash=index&4095u;
+-        if(cache_slot[hash]!=UINT32_MAX && cache_index[hash]==index){stream[i]=cache_slot[hash];continue;}
++        if((tagged?cache_tag[hash]==cache_epoch:cache_slot[hash]!=UINT32_MAX) && cache_index[hash]==index){stream[i]=cache_slot[hash];continue;}
++        cache_tag[hash]=cache_epoch;
+         if(use_raw)raw_snapshot7(index,(unsigned char *)inputs+vertices*24);
+         else if(compact) {
+             float *destination=(float *)inputs+vertices*attribute_count*4;
+@@ -3730,12 +3785,15 @@
+         }
+         cache_index[hash]=index;cache_slot[hash]=vertices;stream[i]=vertices++;
+     }
+-    for(uint32_t i=0;i+2<n;i+=(s_gpu.prim==NV_PRIM_TRIANGLES?3:1)) {
+-        uint32_t slots[3]={i,i+1,i+2};
+-        if(s_gpu.prim==NV_PRIM_TRIANGLE_FAN){slots[0]=0;slots[1]=i+1;}
+-        if(s_gpu.prim==NV_PRIM_TRIANGLE_STRIP && (i&1) && strip_alt_winding()){slots[0]=i+1;slots[1]=i;}
+-        for(unsigned k=0;k<3;++k)triangles[count++]=stream[slots[k]];
++    if(s_decode_mode==2){ /* reference de-duplication, without fetching */
++        uint32_t ref_index[4096],ref_slot[4096],ref_vertices=0;memset(ref_slot,0xFF,sizeof ref_slot);
++        for(uint32_t i=0;i<n;++i){uint32_t index=s_gpu.idx[i],hash=index&4095u,slot;
++            if(ref_slot[hash]!=UINT32_MAX&&ref_index[hash]==index)slot=ref_slot[hash];
++            else{ref_index[hash]=index;ref_slot[hash]=ref_vertices;slot=ref_vertices++;}
++            if(slot!=stream[i])decode_mismatch("program vertex de-duplication");}
++        if(ref_vertices!=vertices)decode_mismatch("program vertex count");
+     }
++    count=batch_triangles(stream,n,triangles);
+     memset(&raw,0,sizeof raw);raw.program=&program[0][0];raw.instructions=instructions;
+     raw.constants=(const float (*)[4])constants;raw.inputs=(const float (*)[16][4])inputs;raw.count=count;raw.indices=triangles;raw.vertex_count=vertices;
+     if(compact){raw.inputs=NULL;raw.compact_inputs=(const float *)inputs;raw.input_mask=used_inputs?used_inputs:1;}

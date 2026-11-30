@@ -1,0 +1,42 @@
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1403,6 +1403,9 @@
+  * and a level load, thousands of kickoffs long, looked frozen. Clearing them
+  * from inside the walk answers the kickoff within a few hundred commands,
+  * without a thread of its own spinning on a host core. */
++/* Optional observation only; installed before the GPU worker is created. */
++static void (*s_pfb_observer)(unsigned,unsigned);
++void xbox_SetPfbObserver(void (*observer)(unsigned,unsigned)) { s_pfb_observer=observer; }
+ static void nv2a_ack_busy_bits(int flip_held)
+ {
+     volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
+@@ -1429,8 +1432,11 @@
+         }
+         /* Interlocked: the vblank-ack thread and the guest change other
+          * bits of the same word meanwhile. */
+-        if (*r & mask)
+-            InterlockedAnd((volatile LONG *)r, (LONG)~mask);
++        if (*r & mask) {
++            LONG prior = InterlockedAnd((volatile LONG *)r, (LONG)~mask);
++            if (s_pfb_observer && NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH && (prior & 0x10000))
++                s_pfb_observer(1, 0); /* after the actual atomic acknowledgment */
++        }
+     }
+ }
+ 
+@@ -1466,6 +1472,7 @@
+          * flips paces only the last. */
+         extern int nv2a_pb_exec_flip_poll(void);
+         int flip_held = nv2a_pb_exec_flip_poll();
++        if (s_pfb_observer) s_pfb_observer(2, flip_held ? 4 : 0);
+         nv2a_ack_busy_bits(flip_held);
+         for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
+             volatile uint32_t *r =
+@@ -1656,6 +1663,7 @@
+         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+                                + g_memory_offset) = GetTickCount();
+ 
++        if (s_pfb_observer) s_pfb_observer(2, 5);
+         Sleep(0);  /* yield; the waiter is spinning on another core */
+     }
+     return 0;

@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.25)
+project(owned_input_gpu LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+if(NOT WORKLOAD_DIR)
+ message(FATAL_ERROR "Pass prepared private WORKLOAD_DIR")
+endif()
+add_executable(owned_input_gpu main.cpp "${ROOT}/tools/owned_input_probe/reference.c"
+ "${ROOT}/src/renderer/resident_program.cpp" "${ROOT}/external/XboxXBERecomp/runtime/gpu/shaders.cpp")
+target_include_directories(owned_input_gpu PRIVATE "${WORKLOAD_DIR}/generated" "${ROOT}/src/renderer" "${ROOT}/external/XboxXBERecomp/runtime")
+target_compile_definitions(owned_input_gpu PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_options(owned_input_gpu PRIVATE /O2 /Ob2 /fp:strict)
+target_link_libraries(owned_input_gpu PRIVATE d3d11 dxgi d3dcompiler)

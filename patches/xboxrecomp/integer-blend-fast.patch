@@ -1,0 +1,55 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -1450,6 +1450,7 @@
+ }
+ 
+ static uint32_t pack_color(const float c[4]);
++#include "nv2a_blend_fast.h"
+ 
+ /* One GL blend factor, per channel (r g b a). */
+ static void blend_factor(uint32_t f, const float s[4], const float d[4],
+@@ -1526,24 +1527,27 @@
+             dst = 0xFF000000u | ((t & 0xF800u) << 8) | ((t & 0x07E0u) << 5)
+                 | ((t & 0x001Fu) << 3);
+         }
+-        for (k = 0; k < 4; k++) {           /* r g b a, 0..1 */
+-            int sh = k == 3 ? 24 : 16 - 8 * k;
+-            sc[k] = (float)((argb >> sh) & 0xFF) / 255.0f;
+-            dc[k] = (float)((dst  >> sh) & 0xFF) / 255.0f;
+-        }
+-        blend_factor(s_gpu.blend_sfactor, sc, dc, sf);
+-        blend_factor(s_gpu.blend_dfactor, sc, dc, df);
+-        for (k = 0; k < 4; k++) {
+-            float a = sc[k] * sf[k], b = dc[k] * df[k];
+-            switch (s_gpu.blend_equation) {
+-            case 0x800A: out[k] = a - b; break;               /* SUBTRACT     */
+-            case 0x800B: out[k] = b - a; break;               /* REV_SUBTRACT */
+-            case 0x8007: out[k] = fminf(sc[k], dc[k]); break; /* MIN          */
+-            case 0x8008: out[k] = fmaxf(sc[k], dc[k]); break; /* MAX          */
+-            default:     out[k] = a + b; break;               /* ADD          */
++        if (!nv2a_blend_fast(argb, dst, s_gpu.blend_sfactor,
++                             s_gpu.blend_dfactor, s_gpu.blend_equation, &argb)) {
++            for (k = 0; k < 4; k++) {           /* r g b a, 0..1 */
++                int sh = k == 3 ? 24 : 16 - 8 * k;
++                sc[k] = (float)((argb >> sh) & 0xFF) / 255.0f;
++                dc[k] = (float)((dst  >> sh) & 0xFF) / 255.0f;
+             }
+-        }
+-        argb = pack_color(out);
++            blend_factor(s_gpu.blend_sfactor, sc, dc, sf);
++            blend_factor(s_gpu.blend_dfactor, sc, dc, df);
++            for (k = 0; k < 4; k++) {
++                float a = sc[k] * sf[k], b = dc[k] * df[k];
++                switch (s_gpu.blend_equation) {
++                case 0x800A: out[k] = a - b; break;               /* SUBTRACT     */
++                case 0x800B: out[k] = b - a; break;               /* REV_SUBTRACT */
++                case 0x8007: out[k] = fminf(sc[k], dc[k]); break; /* MIN          */
++                case 0x8008: out[k] = fmaxf(sc[k], dc[k]); break; /* MAX          */
++                default:     out[k] = a + b; break;               /* ADD          */
++                }
++            }
++            argb = pack_color(out);
++        }
+     }
+ 
+     if (s_gpu.color_mask != 0x01010101u) {

@@ -1,0 +1,151 @@
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -172,6 +172,23 @@
+ void nv2a_backend_register_execution_callbacks(void (*submit)(void),
+     void (*finish)(void), uint32_t (*zpass)(int reset));
+ 
++/* Optional deferred present and reports, for a back end that runs its work
++ * on a thread of its own (it must keep their order with its draws).
++ *
++ * present: at a flip, instead of present_sync and the window hand-off, the
++ * executor passes the finished buffer (guest VA, pitch, AA rows) and the back
++ * end calls present_sync's work, then xbox_FramebufferWindowSet / SetAA /
++ * Present itself, in order. wait nonzero: a frame dump follows on this thread
++ * and needs guest memory synchronized before present returns. va 0: no buffer.
++ *
++ * report: CLEAR_REPORT_VALUE (clear nonzero) and GET_REPORT. The back end
++ * writes the 16-byte report at guest address `at` (stamp, pixel count, 0)
++ * once the count is known; a title polls the slot until it is written, as it
++ * would on the console. With a report hook the zpass callback is not used. */
++void nv2a_backend_register_deferred_present(void (*present)(uint32_t va, uint32_t pitch,
++                                                            uint32_t aa_rows, int wait));
++void nv2a_backend_register_report(void (*report)(uint32_t at, uint64_t stamp, int clear));
++
+ /* Decode a whole texture to 0xAARRGGBB, row-major, width*height entries.
+  * Handles every format the executor can sample (swizzled, linear, DXT).
+  * Returns 0 if the format is not supported. */
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -811,6 +811,10 @@
+ static void (*s_backend_present_sync)(void);
+ static void (*s_backend_submit)(void), (*s_backend_finish)(void);
+ static uint32_t (*s_backend_zpass)(int);
++static void (*s_backend_present)(uint32_t, uint32_t, uint32_t, int);
++static void (*s_backend_report)(uint32_t, uint64_t, int);
++void nv2a_backend_register_deferred_present(void (*present)(uint32_t, uint32_t, uint32_t, int)) { s_backend_present=present; }
++void nv2a_backend_register_report(void (*report)(uint32_t, uint64_t, int)) { s_backend_report=report; }
+ static int (*s_program_draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *);
+ static int s_program_compact;
+ static int (*s_fixed_draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aFixedBatch *);
+@@ -5014,7 +5018,8 @@
+     case 0x09C0: memcpy(&s_gpu.fog_param[0], &param, 4); break;
+     case 0x09C4: memcpy(&s_gpu.fog_param[1], &param, 4); break;
+     case 0x17C8:                                  /* CLEAR_REPORT_VALUE */
+-        if (s_backend_zpass) s_backend_zpass(1);
++        if (s_backend_report) s_backend_report(0, 0, 1);
++        else if (s_backend_zpass) s_backend_zpass(1);
+         s_gpu.zpass_count = 0;
+         break;
+     case 0x17CC:                                  /* SET_ZPASS_PIXEL_COUNT_ENABLE */
+@@ -5031,6 +5036,7 @@
+         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+         uint32_t at = dma_resolve(param & 0x00FFFFFFu);
+         uint64_t stamp = (uint64_t)s_gpu.reports++ * 1000u;
++        if (s_backend_report) { s_backend_report(at, stamp, 0); break; }
+         memcpy(mem + at, &stamp, 8);
+         if (s_backend_zpass) s_gpu.zpass_count=s_backend_zpass(0);
+         memcpy(mem + at + 8, &s_gpu.zpass_count, 4);
+@@ -5175,34 +5181,6 @@
+         /* And this is a completed swap, which is what a title's own swap
+          * counter counts -- see xbox_Nv2aFrameCounterFlip. */
+         xbox_Nv2aFrameCounterFlip();
+-        if (s_backend_present_sync)
+-            s_backend_present_sync();
+-        /* Hand the window a copy of the frame just finished.
+-         *
+-         * The buffer the title has finished is the one the last batch drew
+-         * into, which is what drawn_offset holds and why it exists: by the
+-         * flip, color_offset has already moved to the next buffer. Copying
+-         * here, rather than letting the window read guest memory on its own
+-         * clock, is what stops it showing a surface the rasteriser is still
+-         * writing. */
+-        {
+-            extern void xbox_FramebufferWindowFrameStats(uint32_t);
+-            static uint32_t draws_at_flip;
+-            xbox_FramebufferWindowFrameStats(s_gpu.draws - draws_at_flip);
+-            draws_at_flip = s_gpu.draws;
+-        }
+-        if (s_gpu.pitch) {
+-            extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
+-            uint32_t done = s_gpu.drawn_offset ? s_gpu.drawn_offset
+-                                               : s_gpu.color_offset;
+-            uint32_t pitch = s_gpu.drawn_offset ? s_gpu.drawn_pitch
+-                                                : s_gpu.pitch;
+-            if (done) {
+-                xbox_FramebufferWindowSet(dma_resolve(done), pitch);
+-                xbox_FramebufferWindowSetAA(s_gpu.aa_sy > 1.5f ? 2 : 1);
+-                xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
+-            }
+-        }
+         {
+             /* RECOMP_FB_DUMP_FLIPS: dump every presented frame, not one per
+              * report -- a consecutive sequence, which is what a headless
+@@ -5211,6 +5189,8 @@
+              * exists, so a capture can start mid-game without writing
+              * gigabytes of menus first. */
+             static const char *spec = (const char *)-1;
++            int dump_now = 0;
++            uint32_t done = 0, pitch = 0;
+             if (spec == (const char *)-1)
+                 spec = getenv("RECOMP_FB_DUMP_FLIPS");
+             if (spec) {
+@@ -5220,9 +5200,47 @@
+                     if (f) { fclose(f); on = 1; }
+                 }
+                 s_flip_dumping = on;
+-                if (on)
+-                    dump_surface_bmp();
++                dump_now = on;
++            }
++            /* Hand the window a copy of the frame just finished.
++             *
++             * The buffer the title has finished is the one the last batch drew
++             * into, which is what drawn_offset holds and why it exists: by the
++             * flip, color_offset has already moved to the next buffer. Copying
++             * here, rather than letting the window read guest memory on its own
++             * clock, is what stops it showing a surface the rasteriser is still
++             * writing. */
++            if (s_gpu.pitch) {
++                done = s_gpu.drawn_offset ? s_gpu.drawn_offset : s_gpu.color_offset;
++                pitch = s_gpu.drawn_offset ? s_gpu.drawn_pitch : s_gpu.pitch;
++            }
++            if (s_backend_present) {
++                /* A back end running its work on its own thread presents in
++                 * its own order (nv2a_backend_register_deferred_present). */
++                extern void xbox_FramebufferWindowFrameStats(uint32_t);
++                static uint32_t draws_at_flip;
++                xbox_FramebufferWindowFrameStats(s_gpu.draws - draws_at_flip);
++                draws_at_flip = s_gpu.draws;
++                s_backend_present(done ? dma_resolve(done) : 0, pitch,
++                                  s_gpu.aa_sy > 1.5f ? 2 : 1, dump_now);
++            } else {
++                if (s_backend_present_sync)
++                    s_backend_present_sync();
++                {
++                    extern void xbox_FramebufferWindowFrameStats(uint32_t);
++                    static uint32_t draws_at_flip;
++                    xbox_FramebufferWindowFrameStats(s_gpu.draws - draws_at_flip);
++                    draws_at_flip = s_gpu.draws;
++                }
++                if (done) {
++                    extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
++                    xbox_FramebufferWindowSet(dma_resolve(done), pitch);
++                    xbox_FramebufferWindowSetAA(s_gpu.aa_sy > 1.5f ? 2 : 1);
++                    xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
++                }
+             }
++            if (dump_now)
++                dump_surface_bmp();
+         }
+         s_gpu.drawn_stale = 1;
+         if (s_backend && s_backend->flip)

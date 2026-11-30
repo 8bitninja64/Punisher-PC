@@ -1,0 +1,120 @@
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 9476517..33f260d 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -26,6 +26,7 @@
+  */
+ 
+ #include "kernel.h"
++#include "cache_geometry.h"
+ #include "guest_vmem.h"
+ #include "kernel_missing.h"
+ #include "xbox_memory_layout.h"
+@@ -4005,6 +4006,8 @@ static void bridge_write_iostatus(uint32_t ios_va, NTSTATUS status, uint32_t inf
+ typedef char thobj_tag_matches[(BRIDGE_HANDLE_TAG == 0x48000000u &&
+                                 BRIDGE_HANDLE_MAX == 16384) ? 1 : -1];
+ static HANDLE s_handle_table[BRIDGE_HANDLE_MAX];
++/* Guest volume geometry must survive host path redirection to a directory. */
++static uint32_t s_handle_cache_sectors[BRIDGE_HANDLE_MAX];
+ 
+ /* Every guest thread allocates and frees tokens. Without a lock, two threads
+  * that ask at the same moment can both take the same free slot and get the
+@@ -4039,6 +4042,7 @@ static uint32_t bridge_handle_token_ex(HANDLE h, int fresh)
+     for (i = 1; i < BRIDGE_HANDLE_MAX; i++)
+         if (s_handle_table[i] == NULL) {
+             s_handle_table[i] = h;
++            s_handle_cache_sectors[i] = 0;
+             handle_unlock();
+             return BRIDGE_HANDLE_TAG | (uint32_t)i;
+         }
+@@ -4109,6 +4113,7 @@ static HANDLE bridge_take_handle(uint32_t token)
+             handle_lock();
+             h = s_handle_table[i];
+             s_handle_table[i] = NULL;
++            s_handle_cache_sectors[i] = 0;
+             handle_unlock();
+             return h;
+         }
+@@ -4196,6 +4201,22 @@ static NTSTATUS bridge_create_file_open(
+ 
+     if (NT_SUCCESS(st)) {
+         bridge_write_handle(handle_va, h);
++        if (handle_va) {
++            uint32_t token = BRIDGE_MEM32(handle_va);
++            uint32_t index = token & BRIDGE_HANDLE_MASK;
++            /* The runtime maps the retail XBE header at guest 0x10000.
++             * Its high initialization bits select utility-cache clusters. */
++            uint32_t sectors = 0;
++            if (BRIDGE_MEM32(0x10000u) == 0x48454258u)
++                sectors = recomp_cache_volume_sectors(name.Buffer, name.Length,
++                                                       BRIDGE_MEM32(0x10124u));
++            if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG &&
++                index > 0 && index < BRIDGE_HANDLE_MAX) {
++                handle_lock();
++                s_handle_cache_sectors[index] = sectors;
++                handle_unlock();
++            }
++        }
+         bridge_write_iostatus(iostatus_va, ios.Status, (uint32_t)ios.Information);
+     } else {
+         bridge_write_iostatus(iostatus_va, st, 0);
+@@ -4929,6 +4950,12 @@ static void bridge_NtQueryVolumeInformationFile(void)
+     XBOX_IO_STATUS_BLOCK ios;
+ 
+     memset(&ios, 0, sizeof(ios));
++    if (infoclass == XboxFileFsSizeInformation &&
++        length < sizeof(XBOX_FILE_FS_SIZE_INFORMATION)) {
++        bridge_write_iostatus(ios_va, (NTSTATUS)0xC0000004u, 0);
++        g_eax = 0xC0000004u; /* STATUS_INFO_LENGTH_MISMATCH */
++        return;
++    }
+     if (!bridge_buf_ok(info_va, length, "NtQueryVolumeInformationFile")) {
+         bridge_write_iostatus(ios_va, (NTSTATUS)0xC0000005, 0);
+         g_eax = 0xC0000005u;                 /* STATUS_ACCESS_VIOLATION */
+@@ -4937,6 +4964,28 @@ static void bridge_NtQueryVolumeInformationFile(void)
+     g_eax = (uint32_t)xbox_NtQueryVolumeInformationFile(handle, &ios,
+                 XBOX_TO_NATIVE(info_va), length,
+                 (XBOX_FS_INFORMATION_CLASS)infoclass);
++    if (g_eax == 0 && infoclass == XboxFileFsSizeInformation) {
++        uint32_t token = STACK_ARG(0), index = token & BRIDGE_HANDLE_MASK;
++        uint32_t sectors = 0;
++        if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG &&
++            index > 0 && index < BRIDGE_HANDLE_MAX) {
++            handle_lock();
++            sectors = s_handle_cache_sectors[index];
++            handle_unlock();
++        }
++        if (sectors) {
++            PXBOX_FILE_FS_SIZE_INFORMATION info =
++                (PXBOX_FILE_FS_SIZE_INFORMATION)XBOX_TO_NATIVE(info_va);
++            uint32_t old_sectors = info->SectorsPerAllocationUnit;
++            info->TotalAllocationUnits.QuadPart =
++                info->TotalAllocationUnits.QuadPart * old_sectors / sectors;
++            info->AvailableAllocationUnits.QuadPart =
++                info->AvailableAllocationUnits.QuadPart * old_sectors / sectors;
++            info->SectorsPerAllocationUnit = sectors;
++            fprintf(stderr, "  [VOLUME] cache allocation unit %u bytes\n",
++                    sectors * info->BytesPerSector);
++        }
++    }
+     bridge_write_iostatus(ios_va, ios.Status, (uint32_t)ios.Information);
+ }
+ 
+@@ -6573,6 +6622,17 @@ static void bridge_NtDuplicateObject(void)
+         return;
+     }
+     BRIDGE_MEM32(target_va) = bridge_handle_token_ex(dup, 1);
++    {
++        uint32_t source = STACK_ARG(0), target = BRIDGE_MEM32(target_va);
++        uint32_t si = source & BRIDGE_HANDLE_MASK, ti = target & BRIDGE_HANDLE_MASK;
++        if ((source & 0xFF000000u) == BRIDGE_HANDLE_TAG &&
++            (target & 0xFF000000u) == BRIDGE_HANDLE_TAG &&
++            si > 0 && si < BRIDGE_HANDLE_MAX && ti > 0 && ti < BRIDGE_HANDLE_MAX) {
++            handle_lock();
++            s_handle_cache_sectors[ti] = s_handle_cache_sectors[si];
++            handle_unlock();
++        }
++    }
+     thobj_attach_token(BRIDGE_MEM32(target_va), thobj_from_token(STACK_ARG(0)));
+     if (opts & DUPLICATE_CLOSE_SOURCE)
+         thobj_detach_token(STACK_ARG(0));

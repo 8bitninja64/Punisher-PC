@@ -1,0 +1,117 @@
+--- a/runtime/gpu/backend.h
++++ b/runtime/gpu/backend.h
+@@ -24,6 +24,9 @@
+                        uint32_t stencil) = 0;
+     // indices: the title's 16 bit indices, null for non indexed draws, then start is the first vertex
+     virtual void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) = 0;
++    // Optional direct recorded-array path. False means no draw was submitted.
++    // Threaded adapters must explicitly implement ownership before supporting it.
++    virtual bool Draw32(const State&, uint32_t, uint32_t, const uint32_t*) { return false; }
+     // src_kx, src_ky: the source's guest pixels per pixel of its image, above 1 where the console's frame buffer is
+     // multisampled or drawn scaled down
+     virtual void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects_va,
+--- a/runtime/gpu/d3d12.cpp
++++ b/runtime/gpu/d3d12.cpp
+@@ -458,6 +458,8 @@
+     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
+                uint32_t stencil) override;
+     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override;
++    bool Draw32(const State& s, uint32_t prim, uint32_t count, const uint32_t* indices) override;
++    bool DrawImpl(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices, bool wide);
+     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points,
+               float src_kx, float src_ky) override;
+     void Present(const Surface& front) override;
+@@ -543,7 +545,7 @@
+     ID3D12PipelineState* EnsureDepthCopyPipeline();
+     void DrawDepthCopy(Target& src, Target& dst, ID3D12PipelineState* pso);
+     bool AssembleDraw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices,
+-                      Assembled& a);
++                      Assembled& a, bool wide);
+     bool BindTargets(const State& s);
+     void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh);
+     bool BindStageTexturesAndTargets(const State& s, DrawTextures& stages);
+@@ -2715,11 +2717,12 @@
+ 
+ // Assemble, timed and counted
+ bool D3D12Backend::AssembleDraw(const State& s, uint32_t prim, uint32_t start, uint32_t count,
+-                                const uint8_t* indices, Assembled& a) {
++                                const uint8_t* indices, Assembled& a, bool wide) {
+     bool assembled;
+     {
+         PerfScope perf_assemble{g_perf.assemble};
+-        assembled = Assemble(s, prim, start, count, indices, a);
++        assembled = wide ? Assemble32(s, prim, count, reinterpret_cast<const uint32_t*>(indices), a)
++                         : Assemble(s, prim, start, count, indices, a);
+     }
+     g_perf.verts += a.vertex_count;
+     g_perf.raw += a.vertices.empty();
+@@ -2814,23 +2817,22 @@
+     return moved;
+ }
+ 
+-void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
++bool D3D12Backend::DrawImpl(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices, bool wide) {
+     if (SpriteOnStage3(s, prim)) {
+-        Draw(SpriteStageZero(s), prim, start, count, indices);
+-        return;
++        return DrawImpl(SpriteStageZero(s), prim, start, count, indices, wide);
+     }
+     PerfScope perf_draw{g_perf.draw};
+     g_perf.draws++;
+     if (cap_) CapStep(s.rt);
+-    if (DepthCopy(s)) return;
++    if (DepthCopy(s)) return true;
+     DrawEnd draw_end{ext_};
+     if (ext_) ext_->BeginDraw(s);
+     Assembled& a = asm_;
+-    if (!AssembleDraw(s, prim, start, count, indices, a)) return;
++    if (!AssembleDraw(s, prim, start, count, indices, a, wide)) return false;
+     // past the ring every upload is a buffer of its own: seconds lost on a frame that draws a whole level once
+     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
+-    if (!BindTargets(s)) return;
+-    if (ext_ && ext_->Bound(*this, s, bound_rt_, bound_ds_, a.pretransformed) && !BindTargets(s)) return;
++    if (!BindTargets(s)) return false;
++    if (ext_ && ext_->Bound(*this, s, bound_rt_, bound_ds_, a.pretransformed) && !BindTargets(s)) return false;
+ 
+     // vertex shader
+     DrawShaders sh = ClassifyShaders(s, a, count);
+@@ -2840,19 +2842,19 @@
+ 
+     // stage textures, then the pixel shader made for them
+     DrawTextures stages;
+-    if (!BindStageTexturesAndTargets(s, stages)) return;
++    if (!BindStageTexturesAndTargets(s, stages)) return false;
+     PixelKey pk = MakePixelKey(s, stages.info);
+     pk.quad = sh.quad;
+     sh.pkey = Hash(&pk, sizeof(pk));
+     EnsurePixelShader(pk, sh);
+-    if (!sh.vs_code || !sh.ps_code) return;
++    if (!sh.vs_code || !sh.ps_code) return false;
+ 
+     // pipeline
+     PsoKey k;
+     BuildPipelineKey(s, a, sh.vh, sh.ph, k);
+     k.sprite = sh.sprite;
+     ID3D12PipelineState* pso = EnsurePipeline(k, sh.vs_code, sh.ps_code);
+-    if (!pso) return;
++    if (!pso) return false;
+     if (ext_) binds_ = {};  // the extension may set anything
+     if (pso != binds_.pso) cl_->SetPipelineState(pso);
+     binds_.pso = pso;
+@@ -2879,6 +2881,16 @@
+     uint32_t query = BeginCountedDraw(s);
+     DrawGeometry(a);
+     EndCountedDraw(query);
++    return true;
++}
++
++void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
++    (void)DrawImpl(s, prim, start, count, indices, false);
++}
++
++bool D3D12Backend::Draw32(const State& s, uint32_t prim, uint32_t count, const uint32_t* indices) {
++    if (!indices || !count) return false;
++    return DrawImpl(s, prim, 0, count, reinterpret_cast<const uint8_t*>(indices), true);
+ }
+ 
+ // a guest rect scaled to the target and clamped to it

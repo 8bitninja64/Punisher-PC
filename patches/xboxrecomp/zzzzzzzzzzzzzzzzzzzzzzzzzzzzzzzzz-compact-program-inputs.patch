@@ -1,0 +1,91 @@
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -121,8 +121,17 @@
+     uint32_t vertex_count; /* input count when indices are present */
+     float scale[4]; /* AA x/y, near-plane offset, near-plane enable */
+     float legacy[4]; /* texel-space legacy U/V scale */
++    /* Optional compact handoff: ascending input_mask lanes, four floats each,
++     * tightly packed per vertex. inputs is NULL in this mode. A constant-only
++     * program carries one zero dummy lane (mask 1). Borrowed until return. */
++    const float *compact_inputs;
++    uint32_t input_mask;
+ } Nv2aProgramBatch;
+ void nv2a_backend_register_program_callback(int (*draw)(const Nv2aSurface *,
++    const Nv2aBatch *, const Nv2aProgramBatch *));
++/* Accept either layout; dense programs retain full records. Ordinary
++ * registration restores full records for every program. */
++void nv2a_backend_register_compact_program_callback(int (*draw)(const Nv2aSurface *,
+     const Nv2aBatch *, const Nv2aProgramBatch *));
+ 
+ /* Register (or, with NULL, remove) the back end. Call before the title starts
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -801,7 +801,9 @@
+ static void (*s_backend_submit)(void), (*s_backend_finish)(void);
+ static uint32_t (*s_backend_zpass)(int);
+ static int (*s_program_draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *);
+-void nv2a_backend_register_program_callback(int (*draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *)) { s_program_draw=draw; }
++static int s_program_compact;
++void nv2a_backend_register_program_callback(int (*draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *)) { s_program_draw=draw; s_program_compact=0; }
++void nv2a_backend_register_compact_program_callback(int (*draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *)) { s_program_draw=draw; s_program_compact=1; }
+ void nv2a_backend_register_execution_callbacks(void (*submit)(void),
+     void (*finish)(void), uint32_t (*zpass)(int))
+ {
+@@ -813,6 +815,7 @@
+ {
+     s_backend = backend;
+     s_program_draw = NULL;
++    s_program_compact = 0;
+     nv2a_backend_register_execution_callbacks(NULL,NULL,NULL);
+     s_backend_present_sync = backend ? present_sync : NULL;
+ }
+@@ -3518,6 +3521,7 @@
+     static float (*inputs)[16][4];
+     static uint32_t stream[21844],triangles[65532];
+     uint32_t cache_index[4096],cache_slot[4096],vertices=0,used_inputs=0;
++    unsigned attributes[16],attribute_count=0,compact=0;
+     uint32_t program[136][4], instructions, count=0, n=s_gpu.idx_count;
+     float constants[192][4];
+     Nv2aProgramBatch raw;
+@@ -3536,14 +3540,29 @@
+         const uint32_t *ins=program[i];
+         if(((ins[2]>>26)&3)==2 || ((ins[2]>>11)&3)==2 || ((ins[3]>>28)&3)==2)used_inputs|=1u<<((ins[1]>>9)&15);
+     }
++    compact=s_program_compact && used_inputs!=0xffff;
++    if(compact) {
++        for(unsigned attr=0;attr<16;++attr)if(used_inputs&(1u<<attr))attributes[attribute_count++]=attr;
++        if(!attribute_count)attributes[attribute_count++]=0;
++    }
+     memset(cache_slot,0xFF,sizeof cache_slot);
+     for(uint32_t i=0;i<n;++i) {
+         uint32_t index=s_gpu.idx[i],hash=index&4095u;
+         if(cache_slot[hash]!=UINT32_MAX && cache_index[hash]==index){stream[i]=cache_slot[hash];continue;}
+-        memset(inputs[vertices],0,sizeof inputs[vertices]);
+-        for(unsigned attr=0;attr<16;++attr)if(used_inputs&(1u<<attr)) {
+-            if(!s_gpu.attr[attr].size && attr<NV_VERTEX_ATTRS)memcpy(inputs[vertices][attr],s_gpu.imm_attr[attr],16);
+-            else fetch_attr(&s_gpu.attr[attr],index,inputs[vertices][attr]);
++        if(compact) {
++            float *destination=(float *)inputs+vertices*attribute_count*4;
++            for(unsigned lane=0;lane<attribute_count;++lane,destination+=4) {
++                unsigned attr=attributes[lane];
++                if(!used_inputs)memset(destination,0,16); /* dummy: never read guest memory */
++                else if(!s_gpu.attr[attr].size && attr<NV_VERTEX_ATTRS)memcpy(destination,s_gpu.imm_attr[attr],16);
++                else fetch_attr(&s_gpu.attr[attr],index,destination);
++            }
++        } else {
++            memset(inputs[vertices],0,sizeof inputs[vertices]);
++            for(unsigned attr=0;attr<16;++attr)if(used_inputs&(1u<<attr)) {
++                if(!s_gpu.attr[attr].size && attr<NV_VERTEX_ATTRS)memcpy(inputs[vertices][attr],s_gpu.imm_attr[attr],16);
++                else fetch_attr(&s_gpu.attr[attr],index,inputs[vertices][attr]);
++            }
+         }
+         cache_index[hash]=index;cache_slot[hash]=vertices;stream[i]=vertices++;
+     }
+@@ -3555,6 +3574,7 @@
+     }
+     memset(&raw,0,sizeof raw);raw.program=&program[0][0];raw.instructions=instructions;
+     raw.constants=(const float (*)[4])constants;raw.inputs=(const float (*)[16][4])inputs;raw.count=count;raw.indices=triangles;raw.vertex_count=vertices;
++    if(compact){raw.inputs=NULL;raw.compact_inputs=(const float *)inputs;raw.input_mask=used_inputs?used_inputs:1;}
+     raw.scale[0]=s_gpu.aa_sx;raw.scale[1]=s_gpu.aa_sy;raw.scale[2]=constants[59][2];
+     if(near_clip_enabled<0){const char *near_option=getenv("RECOMP_CLIP_NEAR_Z");near_clip_enabled=!(near_option&&near_option[0]=='0');}
+     raw.scale[3]=(float)near_clip_enabled;

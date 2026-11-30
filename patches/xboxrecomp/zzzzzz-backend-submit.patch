@@ -1,0 +1,61 @@
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -136,6 +136,9 @@
+ 
+ /* Complete queued raster work before publishing queue completion/readback. */
+ void nv2a_pb_exec_flush(void);
++/* Scan boundary: software drain plus submission of owned hardware draws.
++ * State changes need no hardware drain: each backend draw owns its full state. */
++void nv2a_pb_exec_submit(void);
+ 
+ /* Where BACK_END_WRITE_SEMAPHORE_RELEASE (0x1D70) values land: the guest VA
+  * of the semaphore the title reads GPU progress from (for XDK D3D, the
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3163,6 +3163,11 @@
+ void nv2a_pb_exec_flush(void)
+ {
+     if (s_xfq_n) xf_queue_flush();
++}
++
++void nv2a_pb_exec_submit(void)
++{
++    nv2a_pb_exec_flush();
+     if (s_backend_submit) s_backend_submit();
+ }
+ 
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -456,8 +456,8 @@
+     }
+ 
+     if (s_exec_enabled) {
+-        extern void nv2a_pb_exec_flush(void);
+-        nv2a_pb_exec_flush();
++        extern void nv2a_pb_exec_submit(void);
++        nv2a_pb_exec_submit();
+     }
+     if (get_reg) {                            /* what the poll thread writes too */
+         *get_reg = s_get;
+@@ -580,8 +580,8 @@
+     }
+     words = pb_walk_segment(start_va, end_va, 0, &jumps, &unknown);
+     if (s_exec_enabled) {
+-        extern void nv2a_pb_exec_flush(void);
+-        nv2a_pb_exec_flush();
++        extern void nv2a_pb_exec_submit(void);
++        nv2a_pb_exec_submit();
+     }
+ 
+     s_tot_words += words;
+--- a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
++++ b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
+@@ -61,7 +61,7 @@
+ static unsigned s_flushes;
+ static int s_flushed_seen;
+ static uint32_t s_flush_get;
+-void nv2a_pb_exec_flush(void) {
++void nv2a_pb_exec_submit(void) {
+     s_flushes++; s_flushed_seen=s_n; s_flush_get=s_get_reg;
+ }
+ void nv2a_pb_exec_report(void) {}

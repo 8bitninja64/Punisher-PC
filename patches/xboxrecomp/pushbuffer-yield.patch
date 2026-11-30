@@ -1,0 +1,138 @@
+diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
+index 5fab4c3..279e268 100644
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -358,8 +358,34 @@ void nv2a_pb_scan(uint32_t put_phys)
+         s_hist[s_hist_n % PB_HIST].w = w;
+         s_hist_n++;
+ 
+-        if (++words > 0x400000u || unknown > 64) {
+-            s_get = put, s_pend_left = 0;                      /* lost sync, or runaway */
++        /* Yield with GET at the unconsumed header. A long valid queue or
++         * a guest-patched jump must not fabricate completion by snapping to PUT. */
++        if (++words > 0x10000u) {
++            static unsigned yields;
++            if (++yields <= 4 || yields % 100 == 0) {
++                fprintf(stderr, "[PB YIELD] #%u GET=%08X PUT=%08X\n", yields, s_get, put);
++                for (unsigned k = 0; k < PB_HIST && k < s_flow_n; ++k) {
++                    unsigned i = (s_flow_n - 1 - k) % PB_HIST;
++                    fprintf(stderr, "[PB FLOW] %08X: %08X -> %08X\n",
++                            s_flow[i].at, s_flow[i].w, s_flow[i].to);
++                }
++            }
++            if (yields == 32) {
++                const char *path = getenv("RECOMP_PB_SNAPSHOT");
++                if (path) {
++                    FILE *f = fopen(path, "wb");
++                    if (f) {
++                        size_t n = fwrite(mem + 0x80000000u, 1, PB_RAM_BYTES, f);
++                        fclose(f);
++                        fprintf(stderr, "[PB SNAPSHOT] %zu bytes GET=%08X PUT=%08X\n", n, s_get, put);
++                    }
++                }
++            }
++            break;
++        }
++        if (unknown > 64) {
++            fprintf(stderr, "[PB STOP] unknown command limit at GET=%08X PUT=%08X\n", s_get, put);
++            s_get = put, s_pend_left = 0;
+             break;
+         }
+         s_get = (s_get + 4) & PB_PHYS_MASK;
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index 7ade793..82dd805 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1515,8 +1515,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+             static uint32_t get_written = 0xFFFFFFFFu;  /* GET as we last left it */
+             DWORD now_ms = GetTickCount();
+             uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
++            extern int nv2a_pb_dma_walk(void);
++            int dma_walk = nv2a_pb_dma_walk();
++            uint32_t pending_get = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET);
+             if (!flip_held
+-                    && (put != last_put || (now_ms - last_put_ms) > 2000)) {
++                    && (put != last_put || (dma_walk && pending_get != put)
++                        || (now_ms - last_put_ms) > 2000)) {
+                 /* Survey the segment the title just submitted, once. */
+                 {
+                     extern void nv2a_pb_scan(uint32_t);
+@@ -1552,7 +1556,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+                          * before it. */
+                         if (get_written == 0xFFFFFFFFu || get_now != get_written)
+                             nv2a_pb_resync(get_now);
+-                        if (put != last_put)
++                        if (put != last_put || get_now != put)
+                             nv2a_pb_scan(put);
+                     } else {
+                         /* The segment scan, the default: the bytes between
+@@ -1600,8 +1604,10 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+                     volatile uint32_t *get =
+                         (volatile uint32_t *)((char *)regs
+                                               + NV2A_USER_DMA_GET);
+-                    *get = put;
+-                    get_written = put;
++                    /* The DMA walker may yield with pending work. Only the
++                     * legacy segment scanner assumes the full segment finished. */
++                    if (!dma_walk) *get = put;
++                    get_written = *get;
+                 }
+                 last_put = put; last_put_ms = now_ms;
+                 /* GET as well as PUT. A title that stops submitting has either
+diff --git a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
+index 25e3fd5..b4e0ff6 100644
+--- a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
++++ b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
+@@ -31,6 +31,7 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset)
+ 
+ static struct { uint32_t subch, method, param, get; } s_seen[64];
+ static int s_n;
++static unsigned s_release_after;
+ static uint32_t s_title_moves_get_at;       /* a method that makes the title write GET */
+ static uint32_t s_title_get;
+ 
+@@ -43,6 +44,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+         s_seen[s_n].get = s_get_reg;
+     }
+     s_n++;
++    if (s_release_after && --s_release_after == 0) {
++        uint32_t jump = 0x1010u | 1u;
++        memcpy(s_mem + 0x1008, &jump, 4);
++    }
+     if (method == s_title_moves_get_at)
+         s_get_reg = s_title_get;
+ }
+@@ -228,13 +233,32 @@ int main(void)
+         put(0xE00, 0xE00u | 1u);                           /* JUMP 0xE00 */
+         nv2a_pb_scan(0xE04);
+         CHECK(s_n == n0);
+-        CHECK(s_get_reg == 0xE04);
++        CHECK(s_get_reg == 0xE00);
++        put(0xE00, 0xE04u | 1u); /* creator releases the self-jump after yield */
+         put(0xE04, hdr(1, 0, 0x0710)); put(0xE08, 61);
+         nv2a_pb_scan(0xE0C);                               /* in step again */
+         CHECK(s_n == n0 + 1);
+         expect(n0, 0x0710, 61);
+     }
+ 
++    /* More valid commands than one timeslice: no loss or replay across yields. */
++    {
++        int n0 = s_n;
++        title_sets_get(0x1000);
++        put(0x1000, hdr(1, 0, 0x0800)); put(0x1004, 77);
++        put(0x1008, 0x1000u | 1u);
++        put(0x1010, hdr(1, 0, 0x0804)); put(0x1014, 78);
++        s_release_after = 70000;
++        nv2a_pb_scan(0x1018);
++        CHECK(s_n > n0 && s_n < n0 + 70000);
++        CHECK(s_get_reg != 0x1018);
++        for (unsigned i = 0; i < 10 && s_get_reg != 0x1018; ++i)
++            nv2a_pb_scan(0x1018);
++        CHECK(s_release_after == 0);
++        CHECK(s_n == n0 + 70001);
++        CHECK(s_get_reg == 0x1018);
++    }
++
+     if (!s_fail)
+         printf("nv2a pushbuffer walk: ok\n");
+     return s_fail;

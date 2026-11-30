@@ -1,0 +1,69 @@
+--- a/src/video/fb_present_sdl.c
++++ b/src/video/fb_present_sdl.c
+@@ -263,6 +263,18 @@
+ 
+ /* ── The window, on the process main thread ───────────────────────────── */
+ 
++/* Optional overlay (an in-game menu, say) on this presenter. All NULL by
++ * default; all called on the window thread. init runs once, before the first
++ * overlay draw, with the window and its SDL_Renderer. event sees each SDL
++ * event before the input layer and returns nonzero to consume it (the game
++ * then never sees it); SDL_QUIT and this presenter's own events are never
++ * offered. draw runs after the frame is drawn and before SDL_RenderPresent,
++ * with the renderer at window pixel scale (no logical size), and returns
++ * nonzero while it needs redrawing without new frames. */
++void (*g_fb_sdl_overlay_init)(SDL_Window *window, SDL_Renderer *renderer) = NULL;
++int  (*g_fb_sdl_overlay_event)(const SDL_Event *event) = NULL;
++int  (*g_fb_sdl_overlay_draw)(SDL_Renderer *renderer, uint32_t width, uint32_t height) = NULL;
++
+ static int env_on(const char *name)
+ {
+     const char *e = getenv(name);
+@@ -278,6 +290,7 @@
+     uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
+     const char *e;
+     int vsync, scale, quit = 0, guest_done = 0, dirty = 1;
++    int overlay_ready = 0, overlay_busy = 0;
+ 
+     /* Ctrl-C and SIGTERM keep their default meaning; SDL would turn them
+      * into an SDL_QUIT that a headless run never reads. Set before the
+@@ -361,8 +374,12 @@
+         /* Before the first flip, poll at the display rate: the window then
+          * reads the display surface itself. After, the flip's event wakes
+          * the loop. */
+-        if (SDL_WaitEventTimeout(&ev, shown_seq ? 100 : 16)) {
++        if (SDL_WaitEventTimeout(&ev, shown_seq && !overlay_busy ? 100 : 16)) {
+             do {
++                if (g_fb_sdl_overlay_event && ev.type != SDL_QUIT
++                        && ev.type != s_guest_done_event && ev.type != s_frame_event
++                        && g_fb_sdl_overlay_event(&ev))
++                    continue;
+                 /* Keys for the pad stand-in, and the window events that
+                  * release them; it only reads the event. */
+                 xbox_InputSdlEvent(&ev);
+@@ -414,12 +431,25 @@
+                 SDL_UpdateTexture(tex, NULL, px, (int)pitch);
+             dirty = 1;
+         }
++        if (overlay_busy)
++            dirty = 1;
+         if (dirty) {
+             dirty = 0;
+             SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+             SDL_RenderClear(ren);
+             if (tex)
+                 SDL_RenderCopy(ren, tex, NULL, NULL);
++            if (g_fb_sdl_overlay_draw) {
++                int ow = 0, oh = 0;
++                if (!overlay_ready && g_fb_sdl_overlay_init)
++                    g_fb_sdl_overlay_init(win, ren);
++                overlay_ready = 1;
++                SDL_RenderSetLogicalSize(ren, 0, 0);
++                SDL_RenderSetScale(ren, 1.0f, 1.0f);
++                SDL_GetRendererOutputSize(ren, &ow, &oh);
++                overlay_busy = g_fb_sdl_overlay_draw(ren, (uint32_t)ow, (uint32_t)oh);
++                SDL_RenderSetLogicalSize(ren, (int)FB_W, (int)FB_H);
++            }
+             SDL_RenderPresent(ren);
+         }
+ 

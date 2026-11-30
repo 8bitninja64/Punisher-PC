@@ -1,0 +1,11 @@
+*.iso
+*.xbe
+*.vpp
+/The Punisher/
+/private/
+/build/
+/external/
+/.venv/
+__pycache__/
+*.pyc
+*.log

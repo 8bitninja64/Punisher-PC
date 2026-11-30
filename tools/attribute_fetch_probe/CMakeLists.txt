@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.25)
+project(attribute_fetch_probe LANGUAGES C)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/prepare.py" "${CMAKE_CURRENT_BINARY_DIR}/generated" COMMAND_ERROR_IS_FATAL ANY)
+add_executable(attribute_fetch_probe main.c memory.c)
+target_include_directories(attribute_fetch_probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_compile_definitions(attribute_fetch_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(attribute_fetch_probe PRIVATE /O2)

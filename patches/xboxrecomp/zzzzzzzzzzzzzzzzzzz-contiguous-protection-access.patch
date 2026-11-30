@@ -1,0 +1,20 @@
+--- a/src/kernel/kernel_memory.c
++++ b/src/kernel/kernel_memory.c
+@@ -197,6 +197,8 @@
+ 
+ ULONG __stdcall xbox_MmQueryAddressProtect(PVOID VirtualAddress)
+ {
++    { extern void xbox_ContiguousHostAccess(void *, size_t);
++      xbox_ContiguousHostAccess(VirtualAddress, 1); }
+     MEMORY_BASIC_INFORMATION mbi;
+     if (VirtualQuery(VirtualAddress, &mbi, sizeof(mbi))) {
+         /* Return the Xbox-equivalent protection */
+@@ -207,6 +209,8 @@
+ 
+ VOID __stdcall xbox_MmSetAddressProtect(PVOID BaseAddress, ULONG NumberOfBytes, ULONG NewProtect)
+ {
++    { extern void xbox_ContiguousHostAccess(void *, size_t);
++      xbox_ContiguousHostAccess(BaseAddress, NumberOfBytes); }
+     DWORD old_protect;
+     VirtualProtect(BaseAddress, NumberOfBytes, xbox_protect_to_win32(NewProtect), &old_protect);
+     XBOX_TRACE(XBOX_LOG_MEM, "MmSetAddressProtect(%p, %u, 0x%X)", BaseAddress, NumberOfBytes, NewProtect);

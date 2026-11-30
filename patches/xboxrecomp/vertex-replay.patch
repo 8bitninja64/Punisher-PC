@@ -1,0 +1,61 @@
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index a5ea9cc..a9af473 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3653,6 +3684,24 @@ static void draw_primitive(void)
+                     s_gpu.depth_test, s_gpu.depth_func, s_gpu.depth_mask,
+                     s_gpu.tris_drawn - t0,
+                     (unsigned long long)(s_gpu.pixels - p0));
++            if ((s_gpu.xf_mode & 3) == 2 && s_xf) {
++                static unsigned snapshots;
++                const char *prefix = getenv("RECOMP_VSH_SNAPSHOT");
++                if (prefix && snapshots < 192) {
++                    for (unsigned v = 0; v < 3 && v < s_gpu.idx_count; ++v) {
++                        float input[NV2A_VSH_INPUTS][4];
++                        char path[1024];
++                        for (unsigned a = 0; a < NV2A_VSH_INPUTS; ++a) {
++                            if (!s_gpu.attr[a].size)
++                                memcpy(input[a], s_gpu.imm_attr[a], sizeof input[a]);
++                            else fetch_attr(&s_gpu.attr[a], s_gpu.idx[v], input[a]);
++                        }
++                        snprintf(path, sizeof path, "%s%04u.bin", prefix, snapshots++);
++                        nv2a_vsh_snapshot(path, (const float (*)[4])input);
++                        fprintf(stderr, "[VSH SNAPSHOT] %s vertex %u\n", path, s_gpu.idx[v]);
++                    }
++                }
++            }
+             if ((s_gpu.xf_mode & 3) == 2 && s_xf)
+                 fprintf(stderr, "[FTRACE]     v0 %g %g %g %g  v1 %g %g  v2 %g %g%c",
+                         s_xf[0].pos[0], s_xf[0].pos[1], s_xf[0].pos[2],
+diff --git a/src/kernel/nv2a_vsh_interp.c b/src/kernel/nv2a_vsh_interp.c
+index c7fd25d..d98550a 100644
+--- a/src/kernel/nv2a_vsh_interp.c
++++ b/src/kernel/nv2a_vsh_interp.c
+@@ -707,3 +707,15 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
+     }
+     return 0;
+ }
++
++/* Private diagnostic replay state: header, program, constants, one vertex. */
++void nv2a_vsh_snapshot(const char *path, const float in[NV2A_VSH_INPUTS][4]) {
++    uint32_t header[4] = {0x56534831u, s_start_slot, s_cxt_write, 1};
++    FILE *f = fopen(path, "wb");
++    if (!f) return;
++    fwrite(header, sizeof header, 1, f);
++    fwrite(s_program, sizeof s_program, 1, f);
++    fwrite(s_const, sizeof s_const, 1, f);
++    fwrite(in, sizeof(float) * NV2A_VSH_INPUTS * 4, 1, f);
++    fclose(f);
++}
+diff --git a/src/kernel/nv2a_vsh_interp.h b/src/kernel/nv2a_vsh_interp.h
+index 8acb0af..9ba2de1 100644
+--- a/src/kernel/nv2a_vsh_interp.h
++++ b/src/kernel/nv2a_vsh_interp.h
+@@ -56,6 +56,7 @@ const float *nv2a_vsh_constant(uint32_t index);   /* for traces */
+ /* One component of a constant, raw bits: the viewport methods write c[58]
+  * (scale) and c[59] (offset) a word at a time rather than via _CONSTANT. */
+ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word);
++void nv2a_vsh_snapshot(const char *path, const float in[NV2A_VSH_INPUTS][4]);
+ void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4]);
+ 
+ #endif

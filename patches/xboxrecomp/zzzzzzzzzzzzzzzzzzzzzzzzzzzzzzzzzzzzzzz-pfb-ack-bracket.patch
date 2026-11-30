@@ -1,0 +1,10 @@
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1433,6 +1433,7 @@
+         /* Interlocked: the vblank-ack thread and the guest change other
+          * bits of the same word meanwhile. */
+         if (*r & mask) {
++            if (s_pfb_observer && NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH) s_pfb_observer(3, 0);
+             LONG prior = InterlockedAnd((volatile LONG *)r, (LONG)~mask);
+             if (s_pfb_observer && NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH && (prior & 0x10000))
+                 s_pfb_observer(1, 0); /* after the actual atomic acknowledgment */

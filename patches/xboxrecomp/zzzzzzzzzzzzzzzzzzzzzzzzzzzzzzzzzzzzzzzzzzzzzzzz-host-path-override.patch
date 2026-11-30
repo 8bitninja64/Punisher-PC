@@ -1,0 +1,48 @@
+--- a/src/kernel/kernel.h
++++ b/src/kernel/kernel.h
+@@ -572,6 +572,14 @@
+  * do not. */
+ extern void (*g_xbox_path_hook)(const char *xbox_path);
+ 
++/* Optional: a project sets this to replace the host path a drive or device
++ * rule produced (for example a read-only asset overlay). Called after the
++ * translation, on the calling guest thread, with the NUL-terminated result
++ * in host_path; it may rewrite host_path within host_path_chars or leave it.
++ * NULL by default. Partition images and unrecognised paths do not reach it. */
++extern void (*g_xbox_host_path_override)(const char *xbox_path,
++                                         xbox_host_char *host_path, DWORD host_path_chars);
++
+ /*
+  * Which tree a guest path lands in, from the same rule that translates it
+  * (after the title's own drive links). Prints nothing and creates nothing,
+--- a/src/kernel/kernel_path.c
++++ b/src/kernel/kernel_path.c
+@@ -22,6 +22,10 @@
+  * example to print who opened a file). NULL by default. */
+ void (*g_xbox_path_hook)(const char *xbox_path) = NULL;
+ 
++/* See kernel.h. NULL by default. */
++void (*g_xbox_host_path_override)(const char *xbox_path,
++                                  xbox_host_char *host_path, DWORD host_path_chars) = NULL;
++
+ /*
+  * Helper: check if an ANSI string starts with a prefix (case-insensitive).
+  * Returns the number of chars consumed from the prefix, or 0 if no match.
+@@ -656,6 +660,8 @@
+                 host_path_buf[--n] = L'\0';
+         }
+ 
++        if (g_xbox_host_path_override)
++            g_xbox_host_path_override(xbox_path, host_path_buf, buf_size);
+         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %S", xbox_path, host_path_buf);
+         xbox_remember_host_path(host_path_buf);
+         return TRUE;
+@@ -945,6 +951,8 @@
+         }
+         fold_case(host_path_buf, strlen(base_dir));
+ 
++        if (g_xbox_host_path_override)
++            g_xbox_host_path_override(xbox_path, host_path_buf, buf_size);
+         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
+         /* As the Win32 backend does: the bridge reads back the host path
+          * the call it just made translated (the missing-file report, the

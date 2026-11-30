@@ -1,0 +1,79 @@
+# The Punisher (2005): Xbox native recompilation research
+
+Goal: a faithful native Windows port of the original Xbox release, verified uncensored restoration enabled by default, then native Linux/SteamOS. This is a development build; the full campaign and uncensored restoration are not yet validated.
+
+XboxRecomp supplies the native runtime; the project D3D11 renderer reuses verified XboxXBERecomp shader generation. The native build plays from the main menu through gameplay. As of 2026-11-27, measured in the verified section-2 checkpoint (quiet same-executable A/B runs):
+- about 76 fps in the paused checkpoint;
+- about 55-57 fps in scripted active gameplay;
+- a 120 s sustained look/move/fire run completed cleanly.
+
+The engine uses a variable timestep, so frame rates above 60 are timed correctly. Full mission/campaign play is not yet verified by a person. See [progress](docs/PROGRESS.md), [build instructions](docs/BUILD_INSTRUCTIONS.md) and [test matrix](docs/TEST_MATRIX.md).
+
+## Build it from your disc
+
+You need your own copy of the game: the USA Xbox disc image, `Punisher, The (USA).iso`. The repository holds no game data. One command builds everything from the disc. It is safe to re-run; finished steps are skipped.
+
+**Windows** (Git, CMake, Python 3.12 and Visual Studio 2022 with "Desktop development with C++"):
+
+```powershell
+py -3.12 -m pip install capstone==5.0.7
+py -3.12 scripts/setup_from_iso.py --iso "D:\path\to\Punisher, The (USA).iso"
+py -3.12 scripts/play_native.py
+```
+
+**Linux** (setup prints the exact package command for your distribution if anything is missing):
+
+```sh
+python3 -m pip install capstone==5.0.7   # in a venv if your distribution requires one
+python3 scripts/setup_from_iso.py --iso "/path/to/Punisher, The (USA).iso"
+python3 scripts/play_native_linux.py
+```
+
+Setup checks the disc, downloads only pinned, hash-checked open-source dependencies, generates and compiles the game code, and builds the audio JIT and the uncensor tables. On Windows, faster GP-JIT audio also needs MSYS2's gcc (`winget install MSYS2.MSYS2`, then `pacman -S --needed mingw-w64-x86_64-gcc` in the MSYS2 MINGW64 shell). Without it the game plays with the slower audio interpreter, and setup says so. Everything else is automatic.
+
+## Play
+
+```powershell
+python scripts/play_native.py --check
+python scripts/play_native.py
+python scripts/play_native.py --render-scale 3   # 1920x1440 internal, about 4-5% slower at 2x
+```
+
+Defaults: what the launcher turns on, and how to turn it off.
+
+| Feature | Rollback | Details |
+|---|---|---|
+| Uncensored (full-colour environmental kills, restored blood tables) | `--retail` | docs/UNCENSORED_DEFAULT.md |
+| Native 16:9, the game's own anamorphic widescreen projection | `--aspect-4x3`, or F1 then W in game | docs/WIDESCREEN.md |
+| GPU frame hand-off to the window | `--cpu-present` | docs/GPU_PRESENT.md |
+| Asynchronous GPU completion | `--sync-semaphore` / `--sync-fence` | docs/ASYNC_SEMAPHORE.md |
+| D3D11 submit thread | `--single-submit` | docs/SUBMIT_THREAD.md |
+| (Experimental, opt-in `--guest-vsync-off`: the game's own vsync switch off, about 9% faster, froze once in a playtest) | default keeps the switch | docs/GUEST_VSYNC.md |
+| Exact faster per-draw decode (about 10% in the checkpoint, about 6% more in active play at level 2) | `--decode-reference`, or `--decode-level1` | docs/DECODE_FAST.md |
+| Shader bytecode cache: no HLSL compiles after the first start | `--no-shader-cache` | docs/SHADER_CACHE.md |
+
+F1 opens the in-game menu:
+- Uncensored toggle (U);
+- Cheats: the developers' own switches for invulnerability, infinite Slaughter Mode and unlimited environmental kills, all off at start (docs/CHEATS.md);
+- Display: widescreen toggle (W), fullscreen;
+- Performance;
+- Controls.
+
+F11 or Alt+Enter toggles fullscreen.
+
+The launcher plays from the persistent profile under `private/play` and never modifies the original saves or the benchmark fixture. Close the game window to end the session. Controllers (XInput/SDL) are supported. Keyboard fallback:
+- Enter = Start;
+- Z/X/C/V = A/B/X/Y;
+- WASD = movement, IJKL = camera;
+- 1/3 = triggers;
+- arrow keys = D-pad.
+
+## License
+
+This project is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 2 of the License, or (at your option) any later version (GPL-2.0-or-later). The full text is in [LICENSE](LICENSE). It is distributed WITHOUT ANY WARRANTY; see the license for details.
+
+The license covers this project's own code only. The game itself, its data and the code generated from it are not covered and are not part of this repository. Third-party components keep their own licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+No commercial game files or generated proprietary code belong in this repository. Supply your own game. The existing PC installation is preserved as a possible behavioral reference, not used as the port's executable. Original inputs remain unchanged.
+
+Resume with: “Continue The Punisher recompilation project from the latest documented checkpoint.” Session rules are in [CLAUDE.md](CLAUDE.md).

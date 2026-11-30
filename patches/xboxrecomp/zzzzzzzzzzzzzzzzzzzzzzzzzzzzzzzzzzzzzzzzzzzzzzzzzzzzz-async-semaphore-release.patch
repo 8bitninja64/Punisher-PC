@@ -1,0 +1,54 @@
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -195,6 +195,12 @@
+ /* Resolve a dynamically allocated target at each release; zero means unavailable.
+  * Configure before starting the GPU worker; callback must validate guest memory. */
+ void nv2a_pb_set_semaphore_resolver(uint32_t (*resolver)(void));
++/* Optional asynchronous release: the publisher returns nonzero when it has
++ * taken (va, value) and will write it, in submission order, only after a real
++ * GPU completion of everything before it; zero selects the synchronous finish.
++ * The idle hook runs once per device-poller pass on the executor thread. */
++void nv2a_pb_set_semaphore_publisher(int (*publisher)(uint32_t, uint32_t));
++void nv2a_pb_set_idle_hook(void (*hook)(void));
+ 
+ /* Optional hash-gated non-3D object handler; return nonzero if handled. */
+ void nv2a_pb_set_subchannel_handler(int (*handler)(uint32_t, uint32_t, uint32_t));
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -393,6 +393,15 @@
+ static uint32_t (*s_sem_resolver)(void);
+ void nv2a_pb_set_semaphore_resolver(uint32_t (*resolver)(void)) { s_sem_resolver = resolver; }
+ void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
++static int (*s_sem_publisher)(uint32_t, uint32_t);
++static void (*s_idle_hook)(void);
++/* Optional: a back end that takes a release as a GPU completion ticket and
++ * writes the value itself, in order, once that ticket has really completed.
++ * Zero keeps the synchronous finish-then-write path below. */
++void nv2a_pb_set_semaphore_publisher(int (*publisher)(uint32_t, uint32_t)) { s_sem_publisher = publisher; }
++/* Optional: called by the device poller once per pass, on the executor thread. */
++void nv2a_pb_set_idle_hook(void (*hook)(void)) { s_idle_hook = hook; }
++void nv2a_pb_exec_idle(void) { if (s_idle_hook) s_idle_hook(); }
+ 
+ /* Unhandled methods, ranked. The interesting output is not that something was
+  * skipped but which things dominate, because that is the order to implement
+@@ -4688,6 +4697,7 @@
+     if (subch == 0 && method == 0x1D70 && s_sem_resolver)
+         s_sem_va = s_sem_resolver();
+     if (subch == 0 && method == 0x1D70 && s_sem_va) {
++        if (s_sem_publisher && s_sem_publisher(s_sem_va, param)) return;
+         if (s_backend_finish) s_backend_finish();
+         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+         *(volatile uint32_t *)(mem + s_sem_va) = param;
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1667,6 +1667,10 @@
+         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+                                + g_memory_offset) = GetTickCount();
+ 
++        {
++            extern void nv2a_pb_exec_idle(void);
++            nv2a_pb_exec_idle();  /* publish completed GPU work */
++        }
+         if (s_pfb_observer) s_pfb_observer(2, 5);
+         Sleep(0);  /* yield; the waiter is spinning on another core */
+     }

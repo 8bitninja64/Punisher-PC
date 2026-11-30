@@ -1,0 +1,28 @@
+--- a/src/apu/apu_vp.c
++++ b/src/apu/apu_vp.c
+@@ -22,6 +22,9 @@
+ #include "apu_state.h"
+ #include "apu.h"
+ #include "fpconv.h"
++#ifdef PUNISHER_HRTF_EXACT
++#include "audio_hrtf.h"
++#endif
+ 
+ /* #define DEBUG_MCPX */
+ 
+@@ -1582,6 +1585,15 @@
+             (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
+                                      NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
+         if (hrtf_handle != HRTF_NULL_HANDLE) {
++#ifdef PUNISHER_HRTF_EXACT
++            static int hrtf_reference = -1;
++            if (hrtf_reference < 0) {
++                hrtf_reference = !apu_env_on("PUNISHER_HRTF_OPTIMIZED") || apu_env_on("PUNISHER_HRTF_REFERENCE");
++                fprintf(stderr, "[APU] HRTF %s\n", hrtf_reference ? "scalar reference" : "exact SIMD");
++            }
++            if (!hrtf_reference) punisher_hrtf_process(&d->vp.filters[v].hrtf, samples, samples);
++            else
++#endif
+             hrtf_filter_process(&d->vp.filters[v].hrtf, samples, samples);
+             output_channels = 2;
+         }

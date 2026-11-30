@@ -1,0 +1,73 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3708,6 +3708,15 @@
+     return count;
+ }
+ 
++/* RECOMP_FIXED_NO_LIGHTS=1: lit draws with no light enabled (SET_LIGHT_ENABLE_MASK
++ * 0) also take the resident fixed path. With no light the colour is the scene
++ * ambient and the alpha rule, clamped, in fixed_function.hlsl and lit_color
++ * alike (crowds lit by ambient only went through the CPU transform). */
++static int s_fixed_no_lights = -1;
++static int fixed_no_lights(void) {
++    if (s_fixed_no_lights < 0) { const char *v = getenv("RECOMP_FIXED_NO_LIGHTS"); s_fixed_no_lights = v && v[0] == '1'; }
++    return s_fixed_no_lights;
++}
+ static int try_fixed_backend(void) {
+     if(fixed_epoch_mode<0){const char *option=getenv("PUNISHER_FIXED_INDEX_EPOCH");fixed_epoch_mode=option&&option[0]=='1';
+         fprintf(stderr,"[FIXED INDEX EPOCH] enabled=%d\n",fixed_epoch_mode);}
+@@ -3725,7 +3734,7 @@
+     if(capture_enabled)return 0;
+     if(s_gpu.prim!=NV_PRIM_TRIANGLES && s_gpu.prim!=NV_PRIM_TRIANGLE_STRIP && s_gpu.prim!=NV_PRIM_TRIANGLE_FAN)return 0;
+     if(n<3 || n>21844 || s_fixed_min_vertices>21844 || n/3<s_fixed_min_vertices)return 0;
+-    if(!s_reg[0x0314/4] || !s_reg[0x03bc/4] || !s_gpu.attr[2].size)return 0;
++    if(!s_reg[0x0314/4] || (!s_reg[0x03bc/4] && !fixed_no_lights()) || !s_gpu.attr[2].size)return 0;
+     unsigned mode=s_reg[0x0328/4];if(mode>6)return 0;
+     if(fixed_epoch_mode){
+         if(++epoch==0){memset(tags,0,sizeof tags);epoch=1;}
+@@ -3938,10 +3947,45 @@
+     return 1;
+ }
+ 
++/* RECOMP_REJECT_STATS=1 (diagnostic): draws the resident GPU paths refused,
++ * by the state their checks read; the top keys every 5 s. */
++static int s_rej_on = -1;
++static struct { uint64_t key; unsigned long long n, idx; } s_rej[64];
++static unsigned long long s_rej_last;
++static void reject_note(void)
++{
++    uint64_t key; unsigned i, slot = 64;
++    unsigned long long now;
++    if (s_rej_on < 0) { const char *v = getenv("RECOMP_REJECT_STATS"); s_rej_on = v && v[0] == '1'; }
++    if (!s_rej_on) return;
++    key = (uint64_t)(batch_uses_program() ? 1 : 0) | (uint64_t)(s_gpu.fog_enable ? 2 : 0) |
++          (uint64_t)(s_reg[0x1E98/4] ? 4 : 0) | (uint64_t)(s_reg[0x0314/4] ? 8 : 0) |
++          (uint64_t)(s_reg[0x03bc/4] ? 16 : 0) | (uint64_t)(s_gpu.attr[2].size ? 32 : 0) |
++          ((uint64_t)(s_reg[0x0328/4] & 15) << 8) | ((uint64_t)(s_gpu.prim & 15) << 12) |
++          ((uint64_t)(s_gpu.idx_count < 3 ? 0 : s_gpu.idx_count > 21844 ? 2 : 1) << 16) |
++          ((uint64_t)(s_fixed_draw ? 1 : 0) << 18) | ((uint64_t)(s_program_draw ? 1 : 0) << 19);
++    for (i = 0; i < 64; ++i) {
++        if (s_rej[i].n && s_rej[i].key == key) { slot = i; break; }
++        if (!s_rej[i].n && slot == 64) slot = i;
++    }
++    if (slot < 64) { s_rej[slot].key = key; s_rej[slot].n++; s_rej[slot].idx += s_gpu.idx_count; }
++    now = GetTickCount64();
++    if (!s_rej_last) s_rej_last = now;
++    if (now - s_rej_last > 5000) {
++        s_rej_last = now;
++        for (i = 0; i < 64; ++i) if (s_rej[i].n > 1000)
++            fprintf(stderr, "[REJECT] key=%05llX draws=%llu indices=%llu (program=%d fog=%d r1E98=%d r314=%d r3BC=%d normal=%d mode=%u prim=%u n=%u)\n",
++                    (unsigned long long)s_rej[i].key, s_rej[i].n, s_rej[i].idx, (int)(s_rej[i].key & 1), (int)((s_rej[i].key >> 1) & 1),
++                    (int)((s_rej[i].key >> 2) & 1), (int)((s_rej[i].key >> 3) & 1), (int)((s_rej[i].key >> 4) & 1),
++                    (int)((s_rej[i].key >> 5) & 1), (unsigned)((s_rej[i].key >> 8) & 15), (unsigned)((s_rej[i].key >> 12) & 15),
++                    (unsigned)((s_rej[i].key >> 16) & 3));
++    }
++}
+ static void raster_batch_program(void)
+ {
+     if(batch_uses_program()){if(try_program_backend())return;}
+     else if(s_fixed_draw && try_fixed_backend())return;
++    if(!s_mg_flushing || s_mg_flushing==2) reject_note();
+     /* A merged batch the resident paths refused: replay its draws one by one. */
+     if(s_mg_flushing==1){s_mg_failed=1;return;}
+     uint32_t i, n = s_gpu.idx_count;

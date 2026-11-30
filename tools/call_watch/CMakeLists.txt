@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.25)
+project(call_watch LANGUAGES CXX)
+add_executable(call_watch main.cpp)
+target_compile_features(call_watch PRIVATE cxx_std_17)
+target_compile_definitions(call_watch PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(call_watch PRIVATE dbghelp)
+add_executable(call_watch_fixture fixture.cpp)
+target_compile_options(call_watch_fixture PRIVATE /Od)

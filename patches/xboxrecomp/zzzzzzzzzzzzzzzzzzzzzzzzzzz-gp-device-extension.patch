@@ -1,0 +1,111 @@
+--- a/src/apu/apu_state.h
++++ b/src/apu/apu_state.h
+@@ -486,6 +486,7 @@
+ 
+     MCPXAPUVPState vp;
+     MCPXAPUGPState gp;
++    void *project_gp_state; /* Optional external GP core; owned by DSP lifecycle. */
+     MCPXAPUEPState ep;
+ 
+     uint32_t regs[0x20000];
+--- a/src/apu/apu_dsp.c
++++ b/src/apu/apu_dsp.c
+@@ -23,6 +23,9 @@
+  */
+ 
+ #include "apu_state.h"
++#ifdef PUNISHER_GP_DSP_RUNTIME
++#include "audio_gp_runtime.h"
++#endif
+ #include "fpconv.h"
+ 
+ #include <stdlib.h>
+@@ -157,6 +160,9 @@
+ 
+ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
+ {
++#ifdef PUNISHER_GP_DSP_RUNTIME
++    if (punisher_apu_gp_enabled(d)) return;
++#endif
+     int i;
+ 
+     if (s_dsp_ack_count < 0)
+@@ -209,6 +215,9 @@
+     d->ep.realtime = false;
+ 
+     fprintf(stderr, "[APU] DSP GP/EP initialized (STUBBED - passthrough mode)\n");
++#ifdef PUNISHER_GP_DSP_RUNTIME
++    punisher_apu_gp_init(d);
++#endif
+ }
+ 
+ /* Called after the frame thread is joined. Only mcpx_apu_reset_locked
+@@ -216,6 +225,9 @@
+  * Safe to call twice. */
+ void mcpx_apu_dsp_finalize(MCPXAPUState *d)
+ {
++#ifdef PUNISHER_GP_DSP_RUNTIME
++    punisher_apu_gp_finalize(d);
++#endif
+     free(d->gp.dsp);
+     free(d->ep.dsp);
+     d->gp.dsp = NULL;
+@@ -232,6 +244,9 @@
+ void mcpx_apu_dsp_frame(MCPXAPUState *d,
+                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+ {
++#ifdef PUNISHER_GP_DSP_RUNTIME
++    if (punisher_apu_gp_frame(d, mixbins)) return;
++#endif
+     /* Bypass DSP: take mixbin 0 (front-left) and mixbin 1 (front-right)
+      * and write them directly to the monitor frame buffer as the final
+      * EP output.
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -22,6 +22,9 @@
+  */
+ 
+ #include "apu_state.h"
++#ifdef PUNISHER_GP_DSP_RUNTIME
++#include "audio_gp_runtime.h"
++#endif
+ #include "apu.h"
+ #include "apu_xaudio2.h"
+ #include "apu_wav.h"
+@@ -1201,6 +1204,10 @@
+         mcpx_apu_dsp_ack_poll(d);
+ 
+         int kind = mcpx_apu_frame_kind(d, qemu_clock_get_us(QEMU_CLOCK_REALTIME));
++#ifdef PUNISHER_GP_DSP_RUNTIME
++        /* Actual GP command work remains independent of VP/front-end state. */
++        if (kind != APU_FRAME_RENDER) punisher_apu_gp_idle(d);
++#endif
+         bool fe_trapped = kind == APU_FRAME_TRAPPED;
+         bool seq_held = kind == APU_FRAME_HELD;
+ 
+@@ -1479,7 +1486,13 @@
+         if (is_write) {
+             mcpx_apu_write(d, addr, val, size);
+         }
+-    } else if (addr == 0x30000 + NV_PAPU_GPRST) {
++    }
++#ifdef PUNISHER_GP_DSP_RUNTIME
++    else if (addr >= 0x30000 && addr < 0x40000 && punisher_apu_gp_enabled(d)) {
++        if (is_write) punisher_apu_gp_write(d, (uint32_t)(addr - 0x30000), (uint32_t)val, size);
++    }
++#endif
++    else if (addr == 0x30000 + NV_PAPU_GPRST) {
+         if (is_write)
+             mcpx_apu_dsp_gprst_write((uint32_t)val);
+     }
+@@ -1494,6 +1507,10 @@
+ uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size)
+ {
+     if (!d) return 0;
++#ifdef PUNISHER_GP_DSP_RUNTIME
++    if (addr >= 0x30000 && addr < 0x40000 && punisher_apu_gp_enabled(d))
++        return punisher_apu_gp_read(d, (uint32_t)(addr - 0x30000), size);
++#endif
+     if (addr >= 0x20000 && addr < 0x30000) {
+         return mcpx_apu_vp_read(d, addr - 0x20000, size);
+     } else if (addr < 0x20000) {

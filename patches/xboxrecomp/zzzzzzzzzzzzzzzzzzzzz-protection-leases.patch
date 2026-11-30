@@ -1,0 +1,55 @@
+--- a/src/kernel/kernel_memory.c
++++ b/src/kernel/kernel_memory.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include "kernel.h"
++#include "host_protection.h"
+ #include "xbox_memory_layout.h"   /* xbox_PhysNoteRamName */
+ #if defined(_WIN32)
+ /* _aligned_malloc/_aligned_free; POSIX gets them from win32_compat.h */
+@@ -197,10 +198,8 @@
+ 
+ ULONG __stdcall xbox_MmQueryAddressProtect(PVOID VirtualAddress)
+ {
+-    { extern void xbox_ContiguousHostAccess(void *, size_t);
+-      xbox_ContiguousHostAccess(VirtualAddress, 1); }
+     MEMORY_BASIC_INFORMATION mbi;
+-    if (VirtualQuery(VirtualAddress, &mbi, sizeof(mbi))) {
++    if (punisher_host_query(VirtualAddress, &mbi)) {
+         /* Return the Xbox-equivalent protection */
+         return mbi.Protect;
+     }
+@@ -209,10 +208,8 @@
+ 
+ VOID __stdcall xbox_MmSetAddressProtect(PVOID BaseAddress, ULONG NumberOfBytes, ULONG NewProtect)
+ {
+-    { extern void xbox_ContiguousHostAccess(void *, size_t);
+-      xbox_ContiguousHostAccess(BaseAddress, NumberOfBytes); }
+     DWORD old_protect;
+-    VirtualProtect(BaseAddress, NumberOfBytes, xbox_protect_to_win32(NewProtect), &old_protect);
++    punisher_host_protect(BaseAddress, NumberOfBytes, xbox_protect_to_win32(NewProtect), &old_protect);
+     XBOX_TRACE(XBOX_LOG_MEM, "MmSetAddressProtect(%p, %u, 0x%X)", BaseAddress, NumberOfBytes, NewProtect);
+ }
+ 
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include "kernel.h"
++#include "host_protection.h"
+ #include "cache_geometry.h"
+ #include "guest_vmem.h"
+ #include "kernel_missing.h"
+@@ -9076,9 +9077,7 @@
+     uint32_t size    = size_ptr ? BRIDGE_MEM32(size_ptr) : 0;
+     DWORD old = 0;
+ 
+-    { extern void xbox_ContiguousHostAccess(void *, size_t);
+-      xbox_ContiguousHostAccess(XBOX_TO_NATIVE(base_va), size); }
+-    if (VirtualProtect(XBOX_TO_NATIVE(base_va), size, (DWORD)new_prot, &old)) {
++    if (punisher_host_protect(XBOX_TO_NATIVE(base_va), size, (DWORD)new_prot, &old)) {
+         if (old_ptr)
+             BRIDGE_MEM32(old_ptr) = (uint32_t)old;
+         g_eax = 0;  /* STATUS_SUCCESS */

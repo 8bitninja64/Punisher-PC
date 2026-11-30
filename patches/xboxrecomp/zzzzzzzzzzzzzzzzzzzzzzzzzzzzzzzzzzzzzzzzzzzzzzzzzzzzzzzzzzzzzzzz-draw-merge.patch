@@ -1,0 +1,220 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3284,8 +3284,12 @@
+            (method >= 0x1880 && method < 0x1B00);
+ }
+ 
++static int s_mg_flushing, s_mg_failed;
++static uint32_t s_mg_draws;
++static void merge_flush(void);
+ void nv2a_pb_exec_flush(void)
+ {
++    if (s_mg_draws && !s_mg_flushing) merge_flush();
+     if (s_xfq_n) xf_queue_flush();
+ }
+ 
+@@ -3761,14 +3765,14 @@
+             for(unsigned st=1;st<4;++st)reader_init(&readers[4+st],&s_gpu.attr[9+st]);}
+         if(s_decode_mode==2&&(color!=color_attr()||texcoord!=texcoord_attr()))decode_mismatch("attribute selection");
+         float (*v)[4]=inputs[vertex];float position[4];uint32_t flags=1;
+-        if(!batch_fetch(&readers[0],&s_gpu.attr[0],index,position))return 1; /* entire batch rejected */
++        if(!batch_fetch(&readers[0],&s_gpu.attr[0],index,position)){if(s_mg_flushing==1)s_mg_failed=1;return 1;} /* entire batch rejected */
+         if(s_gpu.attr[1].size)batch_fetch(&readers[1],&s_gpu.attr[1],index,v[1]);else memcpy(v[1],s_gpu.imm_attr[1],16);
+         if(batch_fetch(&readers[2],&s_gpu.attr[2],index,v[2]))flags|=4;
+         if(batch_fetch(&readers[3],color,index,v[3]))flags|=8;
+         batch_fetch(&readers[4],texcoord,index,v[4]);
+         for(unsigned st=1;st<4;++st)batch_fetch(&readers[4+st],&s_gpu.attr[9+st],index,v[4+st]);
+         if(!batch_finite(position,4)||!batch_finite(v[1],28))return 0; /* lanes 1..7 */
+-        if(!nv2a_fixed_prepare(mode,(const float *)&s_reg[0x0480/4],s_gpu.composite,position,v[1],v[0],&v[2][3]))return 1;
++        if(!nv2a_fixed_prepare(mode,(const float *)&s_reg[0x0480/4],s_gpu.composite,position,v[1],v[0],&v[2][3])){if(s_mg_flushing==1)s_mg_failed=1;return 1;}
+         if(!batch_finite(v[0],4)||!batch_finite(&v[2][3],1))return 0;
+         memset(v[8],0,16);memcpy(v[8],&flags,4);
+     }
+@@ -3938,6 +3942,8 @@
+ {
+     if(batch_uses_program()){if(try_program_backend())return;}
+     else if(s_fixed_draw && try_fixed_backend())return;
++    /* A merged batch the resident paths refused: replay its draws one by one. */
++    if(s_mg_flushing==1){s_mg_failed=1;return;}
+     uint32_t i, n = s_gpu.idx_count;
+ 
+     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
+@@ -4345,8 +4351,162 @@
+     }
+ }
+ 
++/* RECOMP_DRAW_MERGE=1: consecutive draws with no state change between them
++ * (only BEGIN_END, index pushes and unchanged vertex array registers) are
++ * drawn as one batch. Each draw is converted to its triangle list exactly as
++ * batch_triangles does, so the merged batch is the same triangles in the same
++ * order with the same state. A single pending draw runs unchanged. A merged
++ * batch the resident GPU paths refuse is replayed draw by draw, so every
++ * draw takes the path it took before. Pending draws run before any other
++ * method, at the end of each walk (submit) and at every executor flush. */
++#define MG_TRIS 21843u
++#define MG_ORIG 65536u
++#define MG_MAX_DRAWS 4096u
++static int s_mg_enabled = -1;
++static uint32_t s_mg_n, s_mg_orig_n;
++static uint32_t s_mg_idx[MG_TRIS], s_mg_orig[MG_ORIG], s_mg_tmp[65532];
++static uint32_t s_mg_save_idx[NV_MAX_INDICES];
++static uint32_t s_mg_dprim[MG_MAX_DRAWS], s_mg_dstart[MG_MAX_DRAWS], s_mg_dcount[MG_MAX_DRAWS];
++static VertexAttr s_mg_attr[NV_VERTEX_ATTRS];
++static unsigned long long s_mg_batches, s_mg_merged, s_mg_single, s_mg_replays, s_mg_last;
++/* RECOMP_DRAW_MERGE_VERIFY=1: hash the register file (without the merge-safe
++ * methods), the transform matrices and the vertex-shader constants when a
++ * batch starts, and stop if they differ when it is drawn. */
++static int s_mg_verify = -1;
++static uint64_t s_mg_state;
++static uint64_t merge_state_hash(void)
++{
++    uint64_t h = 0xCBF29CE484222325ull;
++    uint32_t r;
++    for (r = 0; r < 0x2000u / 4u; ++r) {
++        uint32_t m = r * 4u;
++        if (m == 0x17FCu || (m >= 0x1800u && m < 0x1814u) || (m >= 0x1720u && m < 0x17A0u)) continue;
++        h = (h ^ s_reg[r]) * 0x100000001B3ull;
++    }
++    for (r = 0; r < 16; ++r) { uint32_t w; memcpy(&w, &s_gpu.composite[r], 4); h = (h ^ w) * 0x100000001B3ull; }
++    for (r = 0; r < 192; ++r) {
++        const float *c = nv2a_vsh_constant(r);
++        uint32_t k, w;
++        if (!c) continue;
++        for (k = 0; k < 4; ++k) { memcpy(&w, &c[k], 4); h = (h ^ w) * 0x100000001B3ull; }
++    }
++    h = (h ^ s_gpu.xf_mode) * 0x100000001B3ull;
++    return h;
++}
++static void draw_primitive_run(void);
++static int merge_safe_method(uint32_t method)
++{
++    return method == 0x17FC || method == 0x1800 || method == 0x1808 || method == 0x1810 ||
++           (method >= 0x1720 && method < 0x17A0);
++}
++static void merge_report(void)
++{
++    unsigned long long now = GetTickCount64();
++    if (!s_mg_last) s_mg_last = now;
++    if (now - s_mg_last < 5000) return;
++    s_mg_last = now;
++    fprintf(stderr, "[DRAW MERGE] merged_batches=%llu merged_draws=%llu single=%llu replays=%llu\n",
++            s_mg_batches, s_mg_merged, s_mg_single, s_mg_replays);
++}
++static void merge_flush(void)
++{
++    uint32_t prim = s_gpu.prim, count = s_gpu.idx_count, d;
++    int inline_active = s_gpu.inline_active;
++    VertexAttr attr[NV_VERTEX_ATTRS];
++    if (!s_mg_draws || s_mg_flushing) return;
++    if (s_mg_verify > 0 && merge_state_hash() != s_mg_state) {
++        fprintf(stderr, "[STOP] draw merge: state changed while %u draws were pending\n", s_mg_draws);
++        exit(95);
++    }
++    s_mg_flushing = 1;
++    memcpy(attr, s_gpu.attr, sizeof attr);
++    if (count > NV_MAX_INDICES) count = NV_MAX_INDICES;
++    memcpy(s_mg_save_idx, s_gpu.idx, (size_t)count * 4u);
++    memcpy(s_gpu.attr, s_mg_attr, sizeof s_mg_attr);
++    s_gpu.inline_active = 0;
++    if (s_mg_draws == 1) {
++        s_mg_flushing = 2;
++        s_gpu.prim = s_mg_dprim[0];
++        memcpy(s_gpu.idx, s_mg_orig, (size_t)s_mg_dcount[0] * 4u);
++        s_gpu.idx_count = s_mg_dcount[0];
++        draw_primitive_run();
++        s_mg_single++;
++    } else {
++        s_gpu.prim = NV_PRIM_TRIANGLES;
++        memcpy(s_gpu.idx, s_mg_idx, (size_t)s_mg_n * 4u);
++        s_gpu.idx_count = s_mg_n;
++        s_mg_failed = 0;
++        draw_primitive_run();
++        s_mg_batches++;
++        s_mg_merged += s_mg_draws;
++        if (s_mg_failed) {
++            s_mg_flushing = 2;
++            s_mg_replays++;
++            for (d = 0; d < s_mg_draws; ++d) {
++                s_gpu.prim = s_mg_dprim[d];
++                memcpy(s_gpu.idx, s_mg_orig + s_mg_dstart[d], (size_t)s_mg_dcount[d] * 4u);
++                s_gpu.idx_count = s_mg_dcount[d];
++                draw_primitive_run();
++            }
++        }
++    }
++    s_gpu.prim = prim;
++    s_gpu.idx_count = count;
++    memcpy(s_gpu.idx, s_mg_save_idx, (size_t)count * 4u);
++    memcpy(s_gpu.attr, attr, sizeof attr);
++    s_gpu.inline_active = inline_active;
++    s_mg_draws = s_mg_n = s_mg_orig_n = 0;
++    s_mg_flushing = 0;
++    merge_report();
++}
++/* Takes the current draw into the pending batch (1), or flushes what is
++ * pending and leaves the draw to the caller (0). */
++static int merge_take(void)
++{
++    uint32_t n = s_gpu.idx_count, tris;
++    if (s_mg_enabled < 0) {
++        const char *v = getenv("RECOMP_DRAW_MERGE");
++        s_mg_enabled = v && v[0] == '1';
++        v = getenv("RECOMP_DRAW_MERGE_VERIFY");
++        s_mg_verify = s_mg_enabled && v && v[0] == '1';
++        if (s_mg_enabled) fprintf(stderr, "[DRAW MERGE] enabled verify=%d\n", s_mg_verify);
++    }
++    if (!s_mg_enabled || s_mg_flushing) return 0;
++    if (s_gpu.inline_active || n < 3 || n > NV_MAX_INDICES || decode_mode() == 2 ||
++        (s_gpu.prim != NV_PRIM_TRIANGLES && s_gpu.prim != NV_PRIM_TRIANGLE_STRIP &&
++         s_gpu.prim != NV_PRIM_TRIANGLE_FAN) ||
++        !(batch_uses_program() || batch_is_ffp())) {
++        merge_flush();
++        return 0;
++    }
++    tris = batch_triangles(s_gpu.idx, n, s_mg_tmp);
++    if (s_mg_draws && (memcmp(s_mg_attr, s_gpu.attr, sizeof s_mg_attr) || s_mg_n + tris > MG_TRIS ||
++                       s_mg_orig_n + n > MG_ORIG || s_mg_draws >= MG_MAX_DRAWS))
++        merge_flush();
++    if (tris > MG_TRIS || n > MG_ORIG) return 0;   /* too large to hold: draw now */
++    if (!s_mg_draws) {
++        memcpy(s_mg_attr, s_gpu.attr, sizeof s_mg_attr);
++        if (s_mg_verify > 0) s_mg_state = merge_state_hash();
++    }
++    memcpy(s_mg_idx + s_mg_n, s_mg_tmp, (size_t)tris * 4u);
++    s_mg_n += tris;
++    memcpy(s_mg_orig + s_mg_orig_n, s_gpu.idx, (size_t)n * 4u);
++    s_mg_dprim[s_mg_draws] = s_gpu.prim;
++    s_mg_dstart[s_mg_draws] = s_mg_orig_n;
++    s_mg_dcount[s_mg_draws] = n;
++    s_mg_orig_n += n;
++    s_mg_draws++;
++    return 1;
++}
++
+ static void draw_primitive_body(void)
+ {
++    if (s_gpu.prim && s_gpu.idx_count && merge_take()) return;
++    draw_primitive_run();
++}
++
++static void draw_primitive_run(void)
++{
+     float v[4];
+     uint32_t i;
+ 
+@@ -4925,6 +5085,7 @@
+  * run. RECOMP_PB_CONST_FAST=0 sends every word through the dispatcher. */
+ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+ {
++    if (s_mg_draws) merge_flush();   /* pending draws keep their constants */
+     static int on = -1;
+ 
+     if (on < 0) {
+@@ -4946,6 +5107,7 @@
+ 
+ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+ {
++    if (s_mg_draws && (subch != 0 || !merge_safe_method(method))) merge_flush();
+     if(fixed_state_cache_enabled && method<0x1700)fixed_state_dirty=1;
+     if (subch != 0 || !raster_geometry_method(method)) nv2a_pb_exec_flush();
+     /* Draw-merge statistics: only index pushes, BEGIN_END and array offsets/formats

@@ -1,0 +1,16 @@
+--- a/src/apu/apu_mmio_hook.c
++++ b/src/apu/apu_mmio_hook.c
+@@ -103,7 +103,12 @@
+      * a title that waits on one waits forever, and the only way to work out
+      * what it is waiting for is to see the register traffic that precedes the
+      * wait. */
+-    if (apu_env_on("RECOMP_APU_TRACE")) {
++    /* Read once: getenv per MMIO access (every one a fault) cost about 8% of
++     * the game thread. RECOMP_APU_ENV_CACHE=0 looks it up every time (reference). */
++    static int trace = -1, cache = -1;
++    if (cache < 0) { const char *c = getenv("RECOMP_APU_ENV_CACHE"); cache = !(c && c[0] == '0'); }
++    if (trace < 0 || !cache) trace = apu_env_on("RECOMP_APU_TRACE");
++    if (trace) {
+         static unsigned n;
+         if (n++ < 400) {
+             /* The value as well as the offset: finding which register carries

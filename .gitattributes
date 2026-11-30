@@ -1,0 +1,3 @@
+*.patch text eol=lf -whitespace
+# Preserve hash-pinned upstream mappings and unmodified license bytes.
+third_party/controllers/*.txt -text -whitespace

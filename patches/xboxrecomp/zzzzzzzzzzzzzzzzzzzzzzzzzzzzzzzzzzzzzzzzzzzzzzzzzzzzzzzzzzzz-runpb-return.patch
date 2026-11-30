@@ -1,0 +1,152 @@
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -344,14 +344,18 @@
+     }
+     return get;
+ }
++static uint32_t s_dep = 0xFFFFFFFFu;   /* see ring_return */
++static unsigned long long s_ret_same, s_ret_moved;
+ static void leave_ring(uint32_t at, uint32_t target)
+ {
+     if (!s_ring_mode || s_ring_lo >= s_ring_hi || !in_ring(at) || in_ring(target))
+         return;
+     if (++s_anchor_departures % 100000u == 0)
+-        fprintf(stderr, "[PB RING] departures=%llu anchor=%d\n", s_anchor_departures, s_anchor_enabled);
++        fprintf(stderr, "[PB RING] departures=%llu anchor=%d returns same=%llu moved=%llu\n", s_anchor_departures, s_anchor_enabled, s_ret_same, s_ret_moved);
+     if (s_anchor_enabled && s_anchor == 0xFFFFFFFFu)
+         s_anchor = at;
++    if (s_dep == 0xFFFFFFFFu && !s_in_call)
++        s_dep = at;
+     if (s_static_stall_ms) {
+         static unsigned n;
+         if (++n % s_static_stall_every == 0)
+@@ -360,6 +364,89 @@
+ }
+ unsigned long long nv2a_pb_anchor_departures(void) { return s_anchor_departures; }
+ 
++/* Where a static pushbuffer returns to the ring.
++ *
++ * XDK RunPushBuffer (0x003219F0 in the Punisher) JUMPs from the ring into a
++ * pre-built pushbuffer whose last word must JUMP back. In every one of its
++ * paths the return is the ring word after the departure jump, or, when it
++ * places a 5-word fixup record right after the jump, the word after that
++ * record (jump + 0x18; record word 0 holds that return and word 2 the
++ * address of the block's return jump, which identifies the record). Those
++ * ring words are still ahead of the walk, so the title has not reused them.
++ *
++ * The block's own last word can disagree: when the buffer is still busy on the
++ * GPU, RunPushBuffer defers the patch to software method 13 and a 64-slot
++ * record table that it reuses without waiting. Only the game's vsync wait
++ * keeps the GPU close enough for that to be safe; with it off and the walk a
++ * frame behind, method 13 applies a later run's record and the block returns
++ * to that run's ring position (docs/BLOCKERS.md, vsync off).
++ *
++ * s_dep is the ring word the walk left from by a JUMP (a CALL returns through
++ * its own return address). RECOMP_PB_RUNPB_RETURN=1 (with
++ * RECOMP_PB_RING_DEVICE) returns to RunPushBuffer's return instead of the
++ * block's word; unset, the walk follows the block and only counts. */
++static int s_runpb_return = -1;
++
++static uint32_t ring_return(uint32_t at, uint32_t target)
++{
++    uint32_t want;
++    if (s_dep == 0xFFFFFFFFu || !s_ring_mode || in_ring(at) || !in_ring(target))
++        return target;
++    {
++        const uint8_t *m = (const uint8_t *)xbox_GetMemoryOffset();
++        uint32_t rec0 = *(const uint32_t *)(m + (0x80000000u | ((s_dep + 4u) & PB_PHYS_MASK)));
++        uint32_t rec2 = *(const uint32_t *)(m + (0x80000000u | ((s_dep + 12u) & PB_PHYS_MASK)));
++        want = ((rec0 & 0x0FFFFFFCu) == s_dep + 0x18u && rec2 == (at | 0x80000000u)) ? s_dep + 0x18u : s_dep + 4u;
++        want &= PB_PHYS_MASK;
++    }
++    if (s_runpb_return < 0) {
++        const char *v = getenv("RECOMP_PB_RUNPB_RETURN");
++        s_runpb_return = v && v[0] == '1';
++        fprintf(stderr, "[PB RING] RunPushBuffer return=%d\n", s_runpb_return);
++    }
++    if (target == want) {
++        s_dep = 0xFFFFFFFFu;
++        s_ret_same++;
++        return target;
++    }
++    if (++s_ret_moved <= 8 || s_ret_moved % 1000 == 0)
++        fprintf(stderr, "[PB RING] return moved #%llu (same %llu): block at 0x%08X returns to 0x%08X, left from 0x%08X, RunPushBuffer return 0x%08X%s\n",
++                s_ret_moved, s_ret_same, at, target, s_dep, want, s_runpb_return ? "; corrected" : "");
++    s_dep = 0xFFFFFFFFu;
++    return s_runpb_return ? want : target;
++}
++
++/* Did the title write past the walk? Between two walks PUT moved from
++ * s_last_put to put; if the walk's ring position lies strictly inside that
++ * stretch (in ring order), the title overwrote commands the walk had not read
++ * -- D3D was told the GPU was further on than it was. Counted with the ring
++ * bounds only. */
++static uint32_t s_last_put = 0xFFFFFFFFu;
++static unsigned long long s_overruns, s_overrun_checks;
++static void ring_overrun_check(uint32_t put)
++{
++    uint32_t lo = s_ring_lo & PB_PHYS_MASK, hi = s_ring_hi & PB_PHYS_MASK, size, pos, a, b;
++    uint32_t last = s_last_put;
++    s_last_put = put;
++    if (!s_ring_mode || s_ring_lo >= s_ring_hi || last == 0xFFFFFFFFu || last == put)
++        return;
++    if (in_ring(s_get)) pos = s_get;
++    else if (s_in_call && in_ring(s_ret)) pos = s_ret;
++    else if (s_dep != 0xFFFFFFFFu) pos = s_dep;
++    else return;
++    if (!in_ring(last) || !in_ring(put))
++        return;
++    size = hi - lo;
++    a = (put - last + size) % size;     /* how far PUT moved */
++    b = (pos - last + size) % size;     /* where the walk is, from old PUT */
++    s_overrun_checks++;
++    if (b && b < a) {
++        if (++s_overruns <= 8 || s_overruns % 100 == 0)
++            fprintf(stderr, "[PB RING] overrun #%llu of %llu: PUT 0x%08X -> 0x%08X passed the walk at 0x%08X (GET 0x%08X)\n",
++                    s_overruns, s_overrun_checks, last, put, pos, s_get);
++    }
++}
++
+ 
+ /* The title moved GET itself: XDK D3D resets the ring by writing DMA_PUT and
+  * DMA_GET together (CDevice::KickOff's restart path). Walking on from the old
+@@ -373,6 +460,7 @@
+     s_in_call = 0;
+     s_pend_left = 0;
+     s_anchor = 0xFFFFFFFFu;
++    s_dep = 0xFFFFFFFFu;
+     s_pub = s_get;
+ }
+ 
+@@ -446,6 +534,7 @@
+     if (s_exec_enabled)
+         get_reg = xbox_Nv2aRegPtr(NV2A_USER_DMA_GET);
+     ring_bounds(mem);
++    ring_overrun_check(put);
+ 
+     static int service_mode=-1;
+     if(service_mode<0){const char *v=getenv("PUNISHER_PFB_SERVICE");service_mode=v&&!strcmp(v,"1");}
+@@ -465,6 +554,7 @@
+                 s_in_call = 0;
+                 s_pend_left = 0;
+                 s_anchor = 0xFFFFFFFFu;
++                s_dep = 0xFFFFFFFFu;
+                 s_pub = s_get;
+                 continue;
+             }
+@@ -525,6 +615,7 @@
+         if ((w & 0xE0000003u) == 0x20000000u) {         /* old-style jump */
+             target = w & 0x1FFFFFFCu;
+             if (pb_bad_target(w, at, target, put)) { s_get = put, s_pend_left = 0; break; }
++            target = ring_return(at, target);
+             pb_flow(at, w, target);
+             leave_ring(at, target);
+             s_get = target;
+@@ -534,6 +625,7 @@
+         if ((w & 3u) == 1u) {                            /* jump */
+             target = w & 0xFFFFFFFCu;
+             if (pb_bad_target(w, at, target, put)) { s_get = put, s_pend_left = 0; break; }
++            target = ring_return(at, target);
+             pb_flow(at, w, target);
+             leave_ring(at, target);
+             s_get = target;

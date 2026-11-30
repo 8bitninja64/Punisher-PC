@@ -1,0 +1,47 @@
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -4403,27 +4403,29 @@
+  * most one pass of one voice. */
+ static volatile uint8_t g_phys_ram_named[CONTIG_PAGES];
+ 
+-/* The heap block holding `va`, live or free, or -1 when none does. Index
+- * order is address order (empty slots keep the address they had), so the
+- * search finds the last slot starting at or below `va` and steps back over
+- * empty ones. Caller holds g_heap_lock (shared is enough). */
++/* Find the last nonempty block starting at or below va. Coalescing leaves
++ * empty records with address zero; splitting may reuse those records. Only
++ * nonempty records are address-ordered, so empties cannot guide binary search.
++ * Caller holds g_heap_lock (shared is enough). */
+ static int heap_block_at(uint32_t va)
+ {
+     int lo = 0, hi = g_heap_block_count - 1, at = -1;
+     while (lo <= hi) {
+-        int mid = lo + (hi - lo) / 2;
+-        if (g_heap_blocks[mid].addr <= va) {
+-            at = mid;
++        int mid = lo + (hi - lo) / 2, probe = mid;
++        while (probe >= lo && !g_heap_blocks[probe].size)
++            probe--;
++        if (probe < lo) {
++            lo = mid + 1;
++        } else if (g_heap_blocks[probe].addr <= va) {
++            at = probe;
+             lo = mid + 1;
+         } else {
+-            hi = mid - 1;
+-        }
+-    }
+-    for (; at >= 0; at--) {
+-        if (!g_heap_blocks[at].size)
+-            continue;
+-        return (uint64_t)va < (uint64_t)g_heap_blocks[at].addr + g_heap_blocks[at].size ? at : -1;
+-    }
++            hi = probe - 1;
++        }
++    }
++    if (at >= 0 && va >= g_heap_blocks[at].addr &&
++        (uint64_t)va < (uint64_t)g_heap_blocks[at].addr + g_heap_blocks[at].size)
++        return at;
+     return -1;
+ }
+ 

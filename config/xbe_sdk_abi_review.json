@@ -1,0 +1,259 @@
+{
+  "xbe_sha256": "890b23438f510c2b716eadc0da98040dcd927059d63a292fbe11a557771b5aa3",
+  "sdk_revision": "cc9edda3a821a4204dc28783f429b88a27ade4f9",
+  "status": "All 20 scanner ABI entries reviewed (one symbol corrected); static graphics globals recovered; execution gates required.",
+  "mappings": [
+    {
+      "name": "BinkNextFrame",
+      "address": "0x002E91F0",
+      "arguments": [
+        "eax"
+      ],
+      "direct_callers": 1,
+      "evidence": "Bink object dereferenced through EAX; caller loads global object into EAX."
+    },
+    {
+      "name": "BinkWait",
+      "address": "0x002E95D0",
+      "arguments": [
+        "eax"
+      ],
+      "direct_callers": 1,
+      "evidence": "Object fields read through EAX; one direct caller."
+    },
+    {
+      "name": "CDevice_KickOff",
+      "address": "0x00322F50",
+      "arguments": [
+        "edx"
+      ],
+      "direct_callers": 13,
+      "evidence": "Device push pointer read through EDX; caller loads D3D_pDevice into EDX."
+    },
+    {
+      "name": "D3DDevice_DrawVertices",
+      "address": "0x0031DAD0",
+      "arguments": [
+        "stack",
+        "ecx",
+        "eax"
+      ],
+      "direct_callers": 4,
+      "evidence": "Primitive from entry stack slot, start index saved from ECX, count saved from EAX; caller pushes primitive 6."
+    },
+    {
+      "name": "D3DDevice_SetStreamSource",
+      "address": "0x0031B810",
+      "arguments": [
+        "eax",
+        "ebx",
+        "stack"
+      ],
+      "direct_callers": 10,
+      "evidence": "EAX selects 12-byte stream record, EBX is refcounted buffer, stack value stored as stride; caller pushes stride 0x18."
+    },
+    {
+      "name": "D3DDevice_SetTexture",
+      "address": "0x0031F070",
+      "arguments": [
+        "eax",
+        "stack"
+      ],
+      "direct_callers": 17,
+      "evidence": "EAX indexes CDevice texture array; stack contains resource pointer; caller pushes texture and zeroes stage EAX."
+    },
+    {
+      "name": "D3DDevice_SetTransform",
+      "address": "0x0031E830",
+      "arguments": [
+        "eax",
+        "edx"
+      ],
+      "direct_callers": 9,
+      "evidence": "EAX selects 64-byte matrix destination; EDX supplies 16 source dwords; caller selects transform 1."
+    },
+    {
+      "name": "D3DDevice_LightEnable",
+      "address": "0x0031EF20",
+      "arguments": [
+        "eax",
+        "stack"
+      ],
+      "direct_callers": 3,
+      "evidence": "EAX indexes 0x90-byte lights; stack enables/disables. Callers push 0/1 and load EAX index."
+    },
+    {
+      "name": "D3DDevice_SelectVertexShader",
+      "address": "0x0031BA30",
+      "arguments": [
+        "eax",
+        "ebx"
+      ],
+      "direct_callers": 1,
+      "evidence": "EAX shader handle saved in device; EBX emitted as instruction start. Caller loads handle EAX and clears EBX."
+    },
+    {
+      "name": "D3DDevice_SetIndices",
+      "address": "0x0031F2F0",
+      "arguments": [
+        "ebx",
+        "stack"
+      ],
+      "direct_callers": 2,
+      "evidence": "EBX buffer refcount and Data; stack base vertex stored at device+0x1c. Callers pass buffer EBX and push zero."
+    },
+    {
+      "name": "D3DDevice_SetPixelShader",
+      "address": "0x00321470",
+      "arguments": [
+        "eax"
+      ],
+      "direct_callers": 21,
+      "evidence": "EAX handle stored at device+0x784; callers load handles or clear EAX."
+    },
+    {
+      "name": "D3DDevice_SetPixelShaderConstant",
+      "address": "0x00321680",
+      "arguments": [
+        "ecx",
+        "stack",
+        "eax"
+      ],
+      "direct_callers": 10,
+      "evidence": "ECX selects constant, stack pointer supplies float4, EAX counts loop. Caller pushes local float4, EAX=1, ECX=0."
+    },
+    {
+      "name": "D3DDevice_SetRenderTargetFast",
+      "address": "0x0031E370",
+      "arguments": [
+        "stack",
+        "ebx",
+        "unused"
+      ],
+      "direct_callers": 1,
+      "evidence": "Stack color stored device+0x1a04, EBX depth at +0x1a08. Caller pushes color and clears EBX; no flags input survives. Host implementation reads only arguments 0/1."
+    },
+    {
+      "name": "D3DDevice_SetShaderConstantMode",
+      "address": "0x0031BAF0",
+      "arguments": [
+        "eax"
+      ],
+      "direct_callers": 0,
+      "evidence": "EAX bit 0x10 and masked mode stored device+8/+0x1928. Init tail jump 0x3253d2 clears EAX at 0x3253cf; zero direct calls, one observed tail caller."
+    },
+    {
+      "name": "D3DDevice_SetTextureState_TexCoordIndex",
+      "address": "0x0031CDE0",
+      "arguments": [
+        "esi",
+        "stack"
+      ],
+      "direct_callers": 4,
+      "evidence": "ESI stage selects 0x80-byte record; stack is coordinate-index value. Callers ESI=1, push 0."
+    },
+    {
+      "name": "D3DDevice_Swap",
+      "address": "0x00321250",
+      "arguments": [
+        "eax"
+      ],
+      "direct_callers": 13,
+      "evidence": "EAX flags controls present branches; zero defaults to 5. Callers clear EAX."
+    },
+    {
+      "name": "D3DResource_BlockUntilNotBusy",
+      "address": "0x00323070",
+      "arguments": [
+        "eax"
+      ],
+      "direct_callers": 10,
+      "evidence": "Corrected scanner IsBusy label: void resource wait, EAX resource, calls BlockOnTime without boolean return. Callers pass resource then write it; no boolean consumed."
+    },
+    {
+      "name": "D3D_InternalRelease",
+      "address": "0x0031FE30",
+      "arguments": [
+        "esi"
+      ],
+      "direct_callers": 6,
+      "evidence": "ESI resource common/refcount; callers load old target into ESI before call."
+    },
+    {
+      "name": "D3D_MakeRequestedSpace",
+      "address": "0x00322E00",
+      "arguments": [
+        "stack",
+        "eax"
+      ],
+      "direct_callers": 100,
+      "evidence": "Canonical order is MinimumSpace, RequestedSpace: stack minimum, EAX requested bytes. Callers load requested size into EAX and push half as minimum. Callee compares stack minimum against buffer end and adds EAX requested size to the cursor. XbSymbolDatabase independently corroborates this order; corrected the earlier reversed logical slots."
+    },
+    {
+      "name": "Direct3D_CreateDevice",
+      "address": "0x0031FFA0",
+      "arguments": [
+        "unused",
+        "unused",
+        "unused",
+        "eax",
+        "stack",
+        "ecx"
+      ],
+      "direct_callers": 1,
+      "evidence": "Only behavior EAX, presentation stack and output ECX survive. Sole caller 0x16fd54. Host currently reads only 4/5; eliminated slots trap on reads."
+    }
+  ],
+  "private_evidence": "private/analysis/ghidra_abi/evidence",
+  "symbol_corrections": {
+    "D3DResource_IsBusy": {
+      "replacement": "D3DResource_BlockUntilNotBusy",
+      "address": "0x00323070",
+      "reason": "Resource waits on GPU time; no busy boolean calculated/returned. Mislabel would replace a wait with a query."
+    }
+  },
+  "data": {
+    "D3D_Device": {
+      "address": "0x0032C480",
+      "evidence": "CreateDevice 0x31ffdc/0x31ffe1 binds object; failure clears 0x928 dwords = 0x24a0 bytes."
+    },
+    "D3D_pDevice": {
+      "address": "0x0032E928",
+      "evidence": "CreateDevice stores 0x32c480 at 0x31ffe1; all reviewed device methods load it."
+    },
+    "D3D_DirtyFlags": {
+      "address": "0x0032E930",
+      "evidence": "Stream/texture/light state updates OR bits into this global."
+    },
+    "D3D_IndexData": {
+      "address": "0x0032F7D8",
+      "evidence": "SetIndices copies EBX buffer Data or zero here."
+    },
+    "D3D_Streams": {
+      "address": "0x0032C098",
+      "evidence": "SetStreamSource 0x31b826 computes index*12; stride +0, buffer +8."
+    },
+    "D3D_DeferredTextureState": {
+      "address": "0x0032C270",
+      "evidence": "Generic texture state 0x31cff0 computes (stage*32+type)*4; TexCoordIndex type28 at +0x70 agrees."
+    },
+    "D3D_RenderState": {
+      "address": "0x0032E938",
+      "evidence": "0x31fb14 query indexes dwords; default initialization 0x32048d/0x3204a9 uses same base."
+    },
+    "D3D_SimpleRenderStateEncode": {
+      "address": "0x0036E560",
+      "evidence": "Default initialization 0x32049b loads method by state index<92 then calls simple setter; state>=92/136 uses deferred/complex branches matching SDK."
+    },
+    "D3D_FvfShader": {
+      "address": "0x0032BF80",
+      "evidence": "Device initialization 0x326221 stores this object in device+0x794 before SetVertexShader(4) and InitDefaultState."
+    }
+  },
+  "additional_symbols": {
+    "D3D_InitDefaultState": {
+      "address": "0x00325500",
+      "evidence": "Device initialization calls at 0x326262; no arguments/RET. Initializes ten transforms, render-state table, four texture stages, clears texture bindings and writes default screen offset."
+    }
+  }
+}

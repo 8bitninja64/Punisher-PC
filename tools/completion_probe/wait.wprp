@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="Punisher project">
+ <Profiles>
+  <SystemCollector Id="SC" Name="PunisherCompletionSystem"><BufferSize Value="256"/><Buffers Value="128"/></SystemCollector>
+  <EventCollector Id="EC" Name="PunisherCompletionEvents"><BufferSize Value="256"/><Buffers Value="128"/></EventCollector>
+  <SystemProvider Id="SP"><Keywords><Keyword Value="ProcessThread"/><Keyword Value="Loader"/><Keyword Value="CSwitch"/><Keyword Value="ReadyThread"/></Keywords></SystemProvider>
+  <EventProvider Id="GK" Name="Microsoft-Windows-DxgKrnl" Level="5"><Keywords><Keyword Value="0x277"/></Keywords></EventProvider>
+  <EventProvider Id="D3D" Name="Microsoft-Windows-Direct3D11" Level="6"><Keywords><Keyword Value="0xf"/></Keywords></EventProvider>
+  <Profile Id="CompletionWait.Verbose.Memory" Name="CompletionWait" Description="Bounded GPU queue and CPU scheduling observation" LoggingMode="Memory" DetailLevel="Verbose">
+   <Collectors>
+    <SystemCollectorId Value="SC"><SystemProviderId Value="SP"/></SystemCollectorId>
+    <EventCollectorId Value="EC"><EventProviders><EventProviderId Value="GK"/><EventProviderId Value="D3D"/></EventProviders></EventCollectorId>
+   </Collectors>
+  </Profile>
+ </Profiles>
+</WindowsPerformanceRecorder>

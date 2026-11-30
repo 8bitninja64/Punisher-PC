@@ -1,0 +1,20 @@
+--- a/src/kernel/nv2a_combiner.h
++++ b/src/kernel/nv2a_combiner.h
+@@ -27,6 +27,7 @@
+     uint32_t final_c0, final_c1;            /* SET_SPECULAR_FOG_FACTOR */
+     uint32_t control;                       /* SET_COMBINER_CONTROL */
+     uint32_t stage_program;                 /* SET_SHADER_STAGE_PROGRAM */
++    uint32_t other_stage_input;             /* SET_SHADER_OTHER_STAGE_INPUT */
+ } Nv2aCombiner;
+ 
+ /* One pixel. Colours are r,g,b,a in [0,1]; `fog` is (fog colour, factor).
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -4551,6 +4551,7 @@
+         s_gpu.rc_seen = 1;
+         break;
+     case 0x1E70: s_gpu.rc.stage_program = param; break;
++    case 0x1E78: s_gpu.rc.other_stage_input = param; break;
+     case 0x17F8: s_gpu.clip_plane_mode = param; break;
+ 
+     /* Alpha test and fog. */

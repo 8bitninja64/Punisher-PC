@@ -1,0 +1,20 @@
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -2002,6 +2007,17 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
+     return h;
+ }
+ 
++/* Native device completion: signal a validated guest-built KEVENT without
++ * changing the device worker's translated CPU registers. */
++int xbox_SignalGuestEvent(uint32_t guest_va)
++{
++    int type;
++    HANDLE event = ke_guest_event(guest_va, &type);
++    if (!event) return 0;
++    BRIDGE_MEM32(guest_va + 4) = 1;
++    return SetEvent(event) != 0;
++}
++
+ /* ── KeSetEvent (ordinal 145) ────────────────────────────── */
+ static void bridge_KeSetEvent(void)
+ {

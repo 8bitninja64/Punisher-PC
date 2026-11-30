@@ -1,0 +1,110 @@
+--- a/src/kernel/xbox_memory_layout.h
++++ b/src/kernel/xbox_memory_layout.h
+@@ -221,6 +221,8 @@
+ /* Whether physical byte `pa` lies in a live heap block the title named:
+  * the page map refined to the block (see xbox_PhysRamNamedAt). */
+ int xbox_PhysRamNamedAt(uint32_t pa);
++/* Classify a bulk access and shorten its positive maximum at page/block edges. */
++int xbox_PhysRamNamedSpan(uint32_t pa, uint32_t *span);
+ uint32_t xbox_ContiguousInUseBytes(void);
+ 
+ int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -4467,6 +4467,29 @@
+     return named;
+ }
+ 
++/* One physical page can contain named and unnamed heap blocks. Classify and
++ * bound the transfer under the same lock. Unknown gaps use one byte safely;
++ * ordinary blocks need only one lookup. Allocation lifetime rules still apply. */
++int xbox_PhysRamNamedSpan(uint32_t pa, uint32_t *span)
++{
++    uint32_t page_left = CONTIG_PAGE - (pa & (CONTIG_PAGE - 1));
++    int i, named;
++    if (*span > page_left) *span = page_left;
++    if (pa >= XBOX_CONTIG_SIZE || !g_phys_ram_named[pa / CONTIG_PAGE])
++        return 0;
++    AcquireSRWLockShared(&g_heap_lock);
++    i = heap_block_at(pa);
++    named = i < 0 || (!g_heap_blocks[i].free && g_heap_blocks[i].named);
++    if (i >= 0) {
++        uint32_t left = g_heap_blocks[i].size - (pa - g_heap_blocks[i].addr);
++        if (*span > left) *span = left;
++    } else if (*span > 1) {
++        *span = 1;
++    }
++    ReleaseSRWLockShared(&g_heap_lock);
++    return named;
++}
++
+ /* Heap block m is free (and merged with any free neighbours): its pages name
+  * nothing now, except an edge page it shares with a live block. Index order is
+  * address order, so the blocks that can share an edge page are the nearest
+--- a/src/apu/apu_shim.h
++++ b/src/apu/apu_shim.h
+@@ -100,6 +100,8 @@
+ extern uint8_t *g_apu_ram_ptr; /* Set at init to point at Xbox 64MB RAM */
+ /* Where a physical address the title handed the APU lives. See apu_core.c. */
+ uint8_t *mcpx_apu_phys(uint64_t addr);
++/* Resolve a bulk access and shorten *span at physical backing boundaries. */
++uint8_t *mcpx_apu_phys_span(uint64_t addr, size_t *span);
+ /* Which case of mcpx_apu_phys resolved an address, for trace lines. */
+ const char *mcpx_apu_phys_class(uint64_t addr);
+ 
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -94,9 +94,14 @@
+     return (uint32_t)(g_xbox_map_size ? g_xbox_map_size : g_xbox_total_ram);
+ }
+ 
+-uint8_t *mcpx_apu_phys(uint64_t addr)
++static uint8_t *apu_phys_resolve(uint64_t addr, size_t *span)
+ {
+     uint32_t a = (uint32_t)addr & 0x0FFFFFFFu;
++    uint32_t bounded = 0x1000u - (a & 0xfffu);
++    if (span) {
++        if (*span < bounded) bounded = (uint32_t)*span;
++        *span = bounded;
++    }
+     /* RAM above the window's 64 MB. On a 128 MB layout (a devkit) most of
+      * the heap sits above 0x04000000, and so do the sound buffers a title
+      * malloc()s and hands to DirectSound as plain pointers, which
+@@ -118,7 +123,9 @@
+      * from the window, effects played whatever the window held there (white
+      * noise) and the stream played zeros. Only heap pages are recorded, so
+      * the voice-array case below still holds for the image. */
+-    if (xbox_PhysRamNamedAt(a))
++    int named = span ? xbox_PhysRamNamedSpan(a, &bounded) : xbox_PhysRamNamedAt(a);
++    if (span) *span = bounded;
++    if (named)
+         return g_apu_ram_ptr + a;
+     /* A page the contiguous allocator handed out is the window, even where
+      * it overlaps the image's physical range: an image whose BSS runs past
+@@ -129,11 +136,25 @@
+      * page the boot has also allocated as contiguous memory.) */
+     if (xbox_ContiguousPageMap()[a >> 12])
+         return g_apu_ram_ptr + 0x80000000u + a;
+-    if (a >= g_xbox_image_lo && a < g_xbox_image_hi)
++    if (span && a < g_xbox_image_lo && *span > g_xbox_image_lo - a)
++        *span = g_xbox_image_lo - a;
++    if (a >= g_xbox_image_lo && a < g_xbox_image_hi) {
++        if (span && *span > g_xbox_image_hi - a) *span = g_xbox_image_hi - a;
+         return g_apu_ram_ptr + a;
++    }
+     if (a < xbox_ContiguousAllocatedBytes())
+         return g_apu_ram_ptr + 0x80000000u + a;
+     return g_apu_ram_ptr + (a & 0x03FFFFFFu);
++}
++
++uint8_t *mcpx_apu_phys(uint64_t addr)
++{
++    return apu_phys_resolve(addr, NULL);
++}
++
++uint8_t *mcpx_apu_phys_span(uint64_t addr, size_t *span)
++{
++    return apu_phys_resolve(addr, span);
+ }
+ 
+ /* Which of the cases above resolved an address, for the RECOMP_APU_TRACE

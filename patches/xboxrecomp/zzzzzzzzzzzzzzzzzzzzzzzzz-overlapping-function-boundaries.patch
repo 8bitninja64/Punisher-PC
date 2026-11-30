@@ -1,0 +1,22 @@
+--- a/tools/disasm/functions.py
++++ b/tools/disasm/functions.py
+@@ -1631,6 +1631,19 @@
+ 
+             end_addr = self._find_function_end(start_addr, next_func, sec_end)
+ 
++            # A second x86 entry can start inside an instruction of this
++            # stream. It must not truncate this body just after that
++            # instruction: there is no control-flow edge to the other entry.
++            # Keep both candidates, but bound this walk by the next start it
++            # can actually reach. The end walker only crosses its bound when
++            # a decoded instruction straddles it (tables are already bounded).
++            boundary_index = idx + 1
++            while next_func is not None and end_addr > next_func:
++                boundary_index += 1
++                next_func = (sorted_starts[boundary_index]
++                             if boundary_index < len(sorted_starts) else None)
++                end_addr = self._find_function_end(start_addr, next_func, sec_end)
++
+             # Count instructions
+             insns = self.engine.get_instructions_in_range(start_addr, end_addr)
+             num_insns = len(insns)

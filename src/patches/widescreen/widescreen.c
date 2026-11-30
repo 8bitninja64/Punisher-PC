@@ -1,0 +1,108 @@
+/*
+ * Optional native widescreen: the game's own anamorphic 16:9 projection.
+ *
+ * The supplied retail XBE (SHA-256 890b2343..., checked by
+ * scripts/prepare_native_probe.py) builds its D3D present parameters in
+ * sub_00176ED0. When XGetVideoFlags (sub_001C9C18, its only caller is here)
+ * reports the console's widescreen setting and the debug-console byte
+ * "widescreen" at 0x0038EAA8 is set (retail .data value 1), it stores
+ *     aspect = width / height * 0.5625     (constant at 0x003817D4)
+ * instead of
+ *     aspect = width / height * 0.75       (constant at 0x00381694)
+ * in the float at 0x00BA7B9C, with width/height the ints at 0x00D43B58/5C.
+ * That float has one reader, the projection setup at 0x00172384. The branch
+ * also sets D3DPRESENTFLAG_WIDESCREEN, which on a console only selects the TV
+ * encoder's anamorphic output; reporting the setting through the emulated
+ * EEPROM makes the XDK's display-mode path stall in this runtime.
+ *
+ * So the host applies exactly the game's widescreen value: whenever the float
+ * holds the game's own 4:3 result for the current size, it is replaced with
+ * the widescreen result computed the same way. A recomputation (device reset)
+ * is caught at the next call. The presenter shows the frame at 16:9
+ * (RECOMP_DISPLAY_ASPECT). The HUD is drawn as the game draws it in its own
+ * widescreen mode.
+ *
+ * PUNISHER_WIDESCREEN=1 enables it; unset or 0 leaves the game untouched.
+ */
+#include "widescreen.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define WS_ASPECT_VA   0x00BA7B9Cu
+#define WS_WIDTH_VA    0x00D43B58u
+#define WS_HEIGHT_VA   0x00D43B5Cu
+#define WS_DEBUG_VA    0x0038EAA8u
+
+static int s_mode = -1;
+
+int punisher_widescreen_mode(const char *value)
+{
+    if (value == NULL || value[0] == '\0' || strcmp(value, "0") == 0)
+        return PUNISHER_WIDESCREEN_OFF;
+    if (strcmp(value, "1") == 0)
+        return PUNISHER_WIDESCREEN_ON;
+    return PUNISHER_WIDESCREEN_INVALID;
+}
+
+int punisher_widescreen_apply(uint8_t *guest_base, int mode)
+{
+    float aspect, four_three, wide;
+    int32_t w, h;
+
+    if (guest_base == NULL || (mode != PUNISHER_WIDESCREEN_ON && mode != PUNISHER_WIDESCREEN_OFF))
+        return 0;
+    /* The game's own switch must still allow widescreen. */
+    if (mode == PUNISHER_WIDESCREEN_ON && guest_base[WS_DEBUG_VA] == 0)
+        return 0;
+    memcpy(&w, guest_base + WS_WIDTH_VA, 4);
+    memcpy(&h, guest_base + WS_HEIGHT_VA, 4);
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096)
+        return 0;
+    memcpy(&aspect, guest_base + WS_ASPECT_VA, 4);
+    /* Same operations and order as sub_00176ED0: cvtsi2ss, divss, mulss. */
+    four_three = ((float)w / (float)h) * 0.75f;
+    wide = ((float)w / (float)h) * 0.5625f;
+    /* Off (a live toggle from the F1 menu): put back the game's own 4:3 value
+     * wherever this hook's widescreen value is in place. */
+    if (mode == PUNISHER_WIDESCREEN_OFF) {
+        if (aspect != wide)
+            return 0;
+        memcpy(guest_base + WS_ASPECT_VA, &four_three, 4);
+        return 1;
+    }
+    if (aspect != four_three)
+        return 0;
+    memcpy(guest_base + WS_ASPECT_VA, &wide, 4);
+    return 1;
+}
+
+static volatile int s_live = -1;   /* -1: follow PUNISHER_WIDESCREEN */
+static int s_touched;              /* widescreen was ever applied this run */
+
+void punisher_widescreen_set(int on) { s_live = on ? 1 : 0; }
+
+int punisher_widescreen_get(void)
+{
+    if (s_live >= 0)
+        return s_live;
+    return punisher_widescreen_mode(getenv("PUNISHER_WIDESCREEN")) == PUNISHER_WIDESCREEN_ON;
+}
+
+int punisher_widescreen_tick(uint8_t *guest_base)
+{
+    if (s_mode < 0)
+        s_mode = punisher_widescreen_mode(getenv("PUNISHER_WIDESCREEN"));
+    if (s_mode == PUNISHER_WIDESCREEN_INVALID)
+        return -1;
+    {
+        int mode = s_live >= 0 ? (s_live ? PUNISHER_WIDESCREEN_ON : PUNISHER_WIDESCREEN_OFF) : s_mode;
+        /* Off only ever undoes this hook's own value. */
+        if (mode == PUNISHER_WIDESCREEN_OFF && !s_touched)
+            return 0;
+        if (mode == PUNISHER_WIDESCREEN_ON)
+            s_touched = 1;
+        return punisher_widescreen_apply(guest_base, mode);
+    }
+}

@@ -1,0 +1,107 @@
+--- a/runtime/gpu/vertex.h
++++ b/runtime/gpu/vertex.h
+@@ -58,5 +58,7 @@
+ // false when there is nothing to draw
+ // indices: the title's 16 bit indices, null for an unindexed draw
+ bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices, Assembled& out);
++// Raw NV2A ARRAY_ELEMENT32 / DRAW_ARRAYS adapter; never narrow guest indices.
++bool Assemble32(const State& s, uint32_t prim, uint32_t count, const uint32_t* indices, Assembled& out);
+ 
+ }  // namespace gpu
+--- a/runtime/gpu/vertex.cpp
++++ b/runtime/gpu/vertex.cpp
+@@ -189,6 +189,7 @@
+     uint32_t start = 0;
+     uint32_t count = 0;
+     const uint8_t* ip = nullptr;
++    bool wide = false;
+     uint32_t first = 0;         // lowest index
+     uint32_t first_vertex = 0;  // first vertex read, base vertex applied
+     uint32_t span = 0;
+@@ -220,23 +221,23 @@
+     return !(s.vs_handle & 1) && (s.vs_handle & 0xE) == 0x4;
+ }
+ 
+-IndexBounds IndexRange(const uint8_t* ip, uint32_t count) {
+-    uint16_t lo16 = 0xFFFF;
+-    uint16_t hi16 = 0;
++IndexBounds IndexRange(const uint8_t* ip, uint32_t count, bool wide) {
++    uint32_t lowest = UINT32_MAX;
++    uint32_t highest = 0;
+     for (uint32_t i = 0; i < count; i++) {
+-        uint16_t v;
+-        std::memcpy(&v, ip + i * 2, 2);
+-        lo16 = std::min(lo16, v);
+-        hi16 = std::max(hi16, v);
+-    }
+-    return {lo16, hi16};
++        uint32_t v = 0;
++        std::memcpy(&v, ip + size_t(i) * (wide ? 4 : 2), wide ? 4 : 2);
++        lowest = std::min(lowest, v);
++        highest = std::max(highest, v);
++    }
++    return {lowest, highest};
+ }
+ 
+ // logical vertex numbers in draw order
+ uint32_t DrawVertex(const State& s, const DrawRange& d, uint32_t i) {
+     if (!d.ip) return d.start + i;
+-    uint16_t v;
+-    std::memcpy(&v, d.ip + i * 2, 2);
++    uint32_t v = 0;
++    std::memcpy(&v, d.ip + size_t(i) * (d.wide ? 4 : 2), d.wide ? 4 : 2);
+     return v + s.base_vertex;
+ }
+ 
+@@ -327,7 +328,7 @@
+     out.topology = NativeTopology(d.prim);
+     if (d.ip && dense) {
+         out.index_src = d.ip;
+-        out.index16 = true;
++        out.index16 = !d.wide;
+         out.index_count = d.count;
+         out.base_vertex = -int32_t(d.first);
+     } else {
+@@ -434,7 +435,7 @@
+     vs.stream_stride[0] = off;
+ }
+ 
+-bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* ip, Assembled& out) {
++static bool AssembleImpl(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* ip, bool wide, Assembled& out) {
+     ResetAssembled(out);
+     if (!count || prim < 1 || prim > 10) return false;
+ 
+@@ -445,12 +446,18 @@
+ 
+     // the vertex range the draw reads
+     IndexBounds bounds = {0, count - 1};
+-    if (ip) bounds = IndexRange(ip, count);
++    if (ip) bounds = IndexRange(ip, count, wide);
++    // Keep the existing 16-bit API semantics. Wide input must fit the public
++    // signed base-vertex field and cannot underflow/overflow its guest range.
++    if (wide && (uint64_t(bounds.last) - bounds.first + 1 > UINT32_MAX ||
++        bounds.first > INT32_MAX || int64_t(bounds.first) + int32_t(s.base_vertex) < 0 ||
++        int64_t(bounds.last) + int32_t(s.base_vertex) > UINT32_MAX)) return false;
+     DrawRange d;
+     d.prim = prim;
+     d.start = start;
+     d.count = count;
+     d.ip = ip;
++    d.wide = wide;
+     d.first = bounds.first;
+     d.first_vertex = ip ? bounds.first + s.base_vertex : start;
+     d.span = bounds.last - bounds.first + 1;
+@@ -466,4 +473,13 @@
+     return AssembleConverted(s, inputs, d, out);
+ }
+ 
++bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* ip, Assembled& out) {
++    return AssembleImpl(s, prim, start, count, ip, false, out);
++}
++
++bool Assemble32(const State& s, uint32_t prim, uint32_t count, const uint32_t* ip, Assembled& out) {
++    if (!ip) { ResetAssembled(out); return false; }
++    return AssembleImpl(s, prim, 0, count, reinterpret_cast<const uint8_t*>(ip), true, out);
++}
++
+ }  // namespace gpu

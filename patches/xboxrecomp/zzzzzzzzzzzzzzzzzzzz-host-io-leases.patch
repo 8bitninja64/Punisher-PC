@@ -1,0 +1,80 @@
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -4755,3 +4755,15 @@
+ {
+     if (g_contiguous_host_access) g_contiguous_host_access(buffer, bytes);
+ }
++
++/* Balanced synchronous host I/O windows. Pending native I/O stays excluded. */
++static void (*g_contiguous_host_io)(void *, size_t, int);
++void xbox_SetContiguousHostIo(void (*observer)(void *, size_t, int))
++{
++    g_contiguous_host_io = observer;
++}
++void xbox_ContiguousHostIo(void *buffer, size_t bytes, int event)
++{
++    if (g_contiguous_host_io) g_contiguous_host_io(buffer, bytes, event);
++    else if (event == 1) xbox_ContiguousHostAccess(buffer, bytes);
++}
+--- a/src/kernel/kernel_file.c
++++ b/src/kernel/kernel_file.c
+@@ -403,14 +403,15 @@
+ {
+     DWORD bytes_read = 0;
+     BOOL result;
++    DWORD io_error;
+     OVERLAPPED ov;
+     (void)ApcRoutine; (void)ApcContext;
+ 
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
+-    { extern void xbox_ContiguousHostAccess(void *, size_t);
+-      xbox_ContiguousHostAccess(Buffer, Length); }
++    { extern void xbox_ContiguousHostIo(void *, size_t, int);
++      xbox_ContiguousHostIo(Buffer, Length, 1); }
+     overwrite_settle(FileHandle);
+     if (ByteOffset && ByteOffset->QuadPart >= 0) {
+         memset(&ov, 0, sizeof(ov));
+@@ -421,6 +422,11 @@
+         result = ReadFile(FileHandle, Buffer, Length, &bytes_read, NULL);
+     }
+ 
++    io_error = result ? ERROR_SUCCESS : GetLastError();
++    { extern void xbox_ContiguousHostIo(void *, size_t, int);
++      xbox_ContiguousHostIo(Buffer, Length, io_error == ERROR_IO_PENDING ? -1 : 0); }
++    SetLastError(io_error); /* observer calls must not change the I/O result */
++
+     if (result || GetLastError() == ERROR_HANDLE_EOF) {
+         IoStatusBlock->Information = bytes_read;
+         if (bytes_read == 0 && Length > 0) {
+@@ -446,14 +452,15 @@
+ {
+     DWORD bytes_written = 0;
+     BOOL result;
++    DWORD io_error;
+     OVERLAPPED ov;
+     (void)ApcRoutine; (void)ApcContext;
+ 
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
+-    { extern void xbox_ContiguousHostAccess(void *, size_t);
+-      xbox_ContiguousHostAccess(Buffer, Length); }
++    { extern void xbox_ContiguousHostIo(void *, size_t, int);
++      xbox_ContiguousHostIo(Buffer, Length, 1); }
+     overwrite_settle(FileHandle);
+     if (ByteOffset && ByteOffset->QuadPart >= 0) {
+         memset(&ov, 0, sizeof(ov));
+@@ -463,6 +470,11 @@
+     } else {
+         result = WriteFile(FileHandle, Buffer, Length, &bytes_written, NULL);
+     }
++
++    io_error = result ? ERROR_SUCCESS : GetLastError();
++    { extern void xbox_ContiguousHostIo(void *, size_t, int);
++      xbox_ContiguousHostIo(Buffer, Length, io_error == ERROR_IO_PENDING ? -1 : 0); }
++    SetLastError(io_error); /* observer calls must not change the I/O result */
+ 
+     if (result) {
+         IoStatusBlock->Status = STATUS_SUCCESS;

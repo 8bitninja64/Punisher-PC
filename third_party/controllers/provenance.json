@@ -1,0 +1,21 @@
+{
+  "sdl": {
+    "version": "2.32.10",
+    "package": "mingw-w64-x86_64-SDL2-2.32.10-1",
+    "source": "https://github.com/libsdl-org/SDL/tree/release-2.32.10",
+    "dll_sha256": "47a3b27654832d9f7e5719c88078210a3dbfd6407b559c5a3c4eb8ab7d0ebdb6",
+    "official_windows": {
+      "package": "SDL2-2.32.10-win32-x64.zip (official release, MSVC build)",
+      "url": "https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10-win32-x64.zip",
+      "zip_sha256": "6cf9706eefd0a4a06dc764007934d428afaf029fabdd408a9e646048c91e18fb",
+      "dll_sha256": "b37740a72a7a9706216df9f0134894bb7a850b356fd149398c67d874cbcfacb4",
+      "note": "Downloaded by scripts/fetch_pinned.py when no MSYS2 SDL2.dll is supplied; same SDL version."
+    }
+  },
+  "database": {
+    "url": "https://raw.githubusercontent.com/mdqinc/SDL_GameControllerDB/master/gamecontrollerdb.txt",
+    "retrieved": "2026-11-19",
+    "sha256": "a9994e85b0d608cfcb4df0e1424523e488829acb1017b6a2a2adf8df6478cb26",
+    "pin": "Exact vendored bytes; GitHub commit API unavailable (rate limit)."
+  }
+}

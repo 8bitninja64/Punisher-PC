@@ -1,0 +1,28 @@
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -4719,3 +4719,25 @@
+ {
+     return g_mapping_handle;
+ }
++
++/* Borrowed catalog for the two CPU-visible aliases of contiguous storage.
++ * Low RAM uses a different section. Unknown/fallback layouts cannot authorize
++ * page ownership. Caller creates its own private view and owns its lifetime.
++ * Layout creation/destruction must not race callers (same as GetMemoryOffset).
++ */
++HANDLE xbox_QueryContiguousAliases(void **physical, void **tiled, size_t *bytes)
++{
++#if defined(_WIN32)
++    size_t span = xbox_TiledApertureSize();
++    if (!physical || !tiled || !bytes || !g_contig_mapping ||
++        g_contig_memory != (void *)(uintptr_t)(XBOX_CONTIG_BASE + g_memory_offset) ||
++        g_tiled_view != (void *)(uintptr_t)(XBOX_TILED_BASE + g_memory_offset))
++        return NULL;
++    if (span > XBOX_CONTIG_SIZE) span = XBOX_CONTIG_SIZE;
++    *physical = g_contig_memory; *tiled = g_tiled_view; *bytes = span;
++    return g_contig_mapping;
++#else
++    (void)physical; (void)tiled; (void)bytes;
++    return NULL;
++#endif
++}

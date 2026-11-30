@@ -1,0 +1,76 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3652,6 +3652,19 @@
+     return 1;
+ }
+ 
++/* Same attribute order and defaults as fetch_attr; never cache guest bytes. */
++static int raw_audit;
++static unsigned long long raw_batches,raw_vertices;
++static void raw_snapshot7(uint32_t index,unsigned char *out) {
++    const unsigned char *mem=(const unsigned char *)xbox_GetMemoryOffset();
++    static const unsigned sizes[3]={12,4,8},offsets[3]={0,12,16};
++    memset(out,0,24);out[15]=255; /* missing color is (0,0,0,1) */
++    for(unsigned attr=0;attr<3;++attr){const VertexAttr *a=&s_gpu.attr[attr];
++        uint64_t at=(uint64_t)a->offset+(uint64_t)index*a->stride;
++        if(a->offset&&guest_span_ok(at,sizes[attr]))memcpy(out+offsets[attr],mem+at,sizes[attr]);
++    }
++}
++
+ static int try_program_backend(void) {
+     static float (*inputs)[16][4];
+     static uint32_t stream[21844],triangles[65532];
+@@ -3680,11 +3693,18 @@
+         for(unsigned attr=0;attr<16;++attr)if(used_inputs&(1u<<attr))attributes[attribute_count++]=attr;
+         if(!attribute_count)attributes[attribute_count++]=0;
+     }
++    static int raw_enabled=-1;
++    if(raw_enabled<0){const char *v=getenv("PUNISHER_RAW_PROGRAM");raw_enabled=v&&!strcmp(v,"1");v=getenv("PUNISHER_RAW_PROGRAM_AUDIT");raw_audit=v&&!strcmp(v,"1");}
++    unsigned use_raw=raw_enabled&&compact&&used_inputs==7&&!s_gpu.inline_active
++        &&s_gpu.attr[0].type==2&&s_gpu.attr[0].size==3&&s_gpu.attr[0].stride
++        &&s_gpu.attr[1].type==0&&s_gpu.attr[1].size==4&&s_gpu.attr[1].stride
++        &&s_gpu.attr[2].type==2&&s_gpu.attr[2].size==2&&s_gpu.attr[2].stride;
+     memset(cache_slot,0xFF,sizeof cache_slot);
+     for(uint32_t i=0;i<n;++i) {
+         uint32_t index=s_gpu.idx[i],hash=index&4095u;
+         if(cache_slot[hash]!=UINT32_MAX && cache_index[hash]==index){stream[i]=cache_slot[hash];continue;}
+-        if(compact) {
++        if(use_raw)raw_snapshot7(index,(unsigned char *)inputs+vertices*24);
++        else if(compact) {
+             float *destination=(float *)inputs+vertices*attribute_count*4;
+             for(unsigned lane=0;lane<attribute_count;++lane,destination+=4) {
+                 unsigned attr=attributes[lane];
+@@ -3710,6 +3730,7 @@
+     memset(&raw,0,sizeof raw);raw.program=&program[0][0];raw.instructions=instructions;
+     raw.constants=(const float (*)[4])constants;raw.inputs=(const float (*)[16][4])inputs;raw.count=count;raw.indices=triangles;raw.vertex_count=vertices;
+     if(compact){raw.inputs=NULL;raw.compact_inputs=(const float *)inputs;raw.input_mask=used_inputs?used_inputs:1;}
++    if(use_raw){raw.raw_inputs=(const unsigned char *)inputs;raw.compact_inputs=NULL;}
+     raw.scale[0]=s_gpu.aa_sx;raw.scale[1]=s_gpu.aa_sy;raw.scale[2]=constants[59][2];
+     if(near_clip_enabled<0){const char *near_option=getenv("RECOMP_CLIP_NEAR_Z");near_clip_enabled=!(near_option&&near_option[0]=='0');}
+     raw.scale[3]=(float)near_clip_enabled;
+@@ -3740,6 +3761,7 @@
+     if (textures[0].valid) batch.texture=&textures[0];
+     nv2a_pb_exec_flush(); /* Drain software work; the backend owns queued inputs. */
+     if(!s_program_draw(&surf,&batch,&raw))return 0;
++    if(use_raw&&raw_audit){++raw_batches;raw_vertices+=vertices;}
+     s_gpu.batches_program++;s_gpu.verts_program+=n;s_gpu.tris_drawn+=count/3;note_drawn();
+     return 1;
+ }
+@@ -5350,6 +5372,7 @@
+ 
+ void nv2a_pb_exec_report(void)
+ {
++    if(raw_audit)fprintf(stderr,"[RAW PROGRAM] batches=%llu vertices=%llu\n",raw_batches,raw_vertices);
+     nv2a_pb_exec_flush();
+     peek_addresses();
+     peek_chain();
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -126,6 +126,7 @@
+      * program carries one zero dummy lane (mask 1). Borrowed until return. */
+     const float *compact_inputs;
+     uint32_t input_mask;
++    const unsigned char *raw_inputs;
+ } Nv2aProgramBatch;
+ void nv2a_backend_register_program_callback(int (*draw)(const Nv2aSurface *,
+     const Nv2aBatch *, const Nv2aProgramBatch *));

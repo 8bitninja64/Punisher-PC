@@ -1,0 +1,27 @@
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -3323,15 +3323,21 @@
+                  * rep movsd, which the lifter lowers to a host memcpy, and
+                  * that faulted at 0xFE830B78 with no way to resume. Plain
+                  * memory keeps what the title writes. */
+-                enum { APU_TRAP_BYTES = 0x00030000 };
++                DWORD APU_TRAP_BYTES = 0x00030000;
++#ifdef PUNISHER_GP_DSP_RUNTIME
++                /* An actual external GP core owns its memory and registers. */
++                const char *gp_mode = getenv("PUNISHER_GP_DSP");
++                if (gp_mode && !strcmp(gp_mode, "1")) APU_TRAP_BYTES = 0x00040000;
++#endif
+                 DWORD old_protect;
+                 if (VirtualProtect((char *)g_mcpx_memory, APU_TRAP_BYTES,
+                                    PAGE_NOACCESS, &old_protect))
+                     g_apu_mmio_trapped = 1;
+                 if (g_apu_mmio_trapped)
+                     fprintf(stderr, "  APU: 0x%08X..0x%08X trapped for MMIO"
+-                                    " (GP/EP DSP memory left as RAM)\n",
+-                            XBOX_MCPX_BASE, XBOX_MCPX_BASE + APU_TRAP_BYTES);
++                                    " (%s)\n",
++                            XBOX_MCPX_BASE, XBOX_MCPX_BASE + APU_TRAP_BYTES,
++                            APU_TRAP_BYTES == 0x40000 ? "GP trapped; EP left as RAM" : "GP/EP DSP memory left as RAM");
+                 *(volatile uint32_t *)((char *)g_mcpx_memory
+                                        + MCPX_AC97_CODEC_STATUS)
+                     |= MCPX_AC97_CODEC_READY;

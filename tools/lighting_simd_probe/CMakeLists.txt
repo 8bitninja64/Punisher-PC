@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.25)
+project(lighting_simd_probe C)
+set(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+set(SDK "${ROOT}/external/xboxrecomp")
+execute_process(COMMAND python "${CMAKE_CURRENT_SOURCE_DIR}/prepare.py" "${CMAKE_CURRENT_BINARY_DIR}/generated" COMMAND_ERROR_IS_FATAL ANY)
+foreach(mode reference candidate)
+ add_executable(lighting_${mode} "${CMAKE_CURRENT_BINARY_DIR}/generated/fixture.c" "${CMAKE_CURRENT_BINARY_DIR}/generated/${mode}.c"
+ "${SDK}/src/kernel/nv2a_vsh_interp.c" "${SDK}/src/kernel/nv2a_combiner.c" "${SDK}/src/kernel/nv2a_flip_hold.c")
+ target_include_directories(lighting_${mode} PRIVATE "${ROOT}/src/runtime" "${SDK}/src/kernel" "${SDK}/src" "${SDK}/tests/nv2a_ffp_backend")
+ target_compile_options(lighting_${mode} PRIVATE /O2 /Ob2 /fp:strict)
+ target_compile_definitions(lighting_${mode} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+endforeach()

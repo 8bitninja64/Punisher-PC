@@ -1,0 +1,68 @@
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -88,6 +88,12 @@
+     uint32_t stencil_enable, stencil_func, stencil_ref, stencil_func_mask;
+     uint32_t stencil_write_mask, stencil_fail, stencil_zfail, stencil_zpass;
+     uint32_t zeta_pitch, zpass_enable;
++    /* Fog unit (SET_FOG_ENABLE/MODE/PARAMS), filled only for a back end that
++     * declared GPU fog (nv2a_backend_set_gpu_fog); zero otherwise. The
++     * executor's fog factor is fog_factor(fog coordinate): oFog.x for a vertex
++     * program, 0 for fixed function. */
++    uint32_t fog_enable, fog_mode;
++    float    fog_param[2];
+ } Nv2aRenderState;
+ 
+ typedef struct {
+@@ -189,6 +195,11 @@
+                                                             uint32_t aa_rows, int wait));
+ void nv2a_backend_register_report(void (*report)(uint32_t at, uint64_t stamp, int clear));
+ 
++/* The back end computes the fog factor itself on its resident (GPU)
++ * programmable and fixed-function paths: fogged batches go to them instead of
++ * the CPU transform, and Nv2aRenderState carries the fog state. */
++void nv2a_backend_set_gpu_fog(int on);
++
+ /* Decode a whole texture to 0xAARRGGBB, row-major, width*height entries.
+  * Handles every format the executor can sample (swizzled, linear, DXT).
+  * Returns 0 if the format is not supported. */
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -880,8 +880,20 @@
+ /* Render state in the NV2A's own values, gathered from what the executor
+  * tracks and from the register mirror for what it does not (culling, the
+  * depth range). */
++static int s_gpu_fog;
++void nv2a_backend_set_gpu_fog(int on) { s_gpu_fog = on ? 1 : 0; }
++
+ static void current_render_state(Nv2aRenderState *r)
+ {
++    if (s_gpu_fog) {
++        r->fog_enable = s_gpu.fog_enable ? 1u : 0u;
++        r->fog_mode = s_gpu.fog_mode;
++        r->fog_param[0] = s_gpu.fog_param[0];
++        r->fog_param[1] = s_gpu.fog_param[1];
++    } else {
++        r->fog_enable = r->fog_mode = 0;
++        r->fog_param[0] = r->fog_param[1] = 0.0f;
++    }
+     r->blend_enable      = s_gpu.blend_enable;
+     r->blend_src         = s_gpu.blend_sfactor;
+     r->blend_dst         = s_gpu.blend_dfactor;
+@@ -3704,7 +3716,7 @@
+     float constants[NV2A_FIXED_CONSTANTS][4];
+     Nv2aFixedBatch raw;Nv2aSurface surf;Nv2aRenderState rs;Nv2aTexture textures[4];Nv2aBatch batch;
+     static int no_rc=-1,capture_enabled=-1,near_clip_enabled=-1;
+-    if(!s_fixed_draw || s_gpu.fog_enable || s_reg[0x1E98/4])return 0;
++    if(!s_fixed_draw || (s_gpu.fog_enable&&!s_gpu_fog) || s_reg[0x1E98/4])return 0;
+     if(capture_enabled<0)capture_enabled=getenv("PUNISHER_VERTEX_CAPTURE")!=NULL || getenv("RECOMP_FFP_TRACE")!=NULL;
+     if(capture_enabled)return 0;
+     if(s_gpu.prim!=NV_PRIM_TRIANGLES && s_gpu.prim!=NV_PRIM_TRIANGLE_STRIP && s_gpu.prim!=NV_PRIM_TRIANGLE_FAN)return 0;
+@@ -3822,7 +3834,7 @@
+     static int no_rc=-1,capture_enabled=-1,near_clip_enabled=-1;
+     /* These options are fixed at process startup. The capture trigger file is
+      * still checked by the scalar recorder; do not poll the environment per batch. */
+-    if(!s_program_draw || s_gpu.fog_enable || s_reg[0x1E98/4])return 0;
++    if(!s_program_draw || (s_gpu.fog_enable&&!s_gpu_fog) || s_reg[0x1E98/4])return 0;
+     if(capture_enabled<0)capture_enabled=getenv("PUNISHER_VERTEX_CAPTURE")!=NULL;
+     if(capture_enabled)return 0;
+     if(s_gpu.prim!=NV_PRIM_TRIANGLES && s_gpu.prim!=NV_PRIM_TRIANGLE_STRIP && s_gpu.prim!=NV_PRIM_TRIANGLE_FAN)return 0;

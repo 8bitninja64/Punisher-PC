@@ -1,0 +1,217 @@
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -20,14 +20,15 @@
+  * so a back end only ever sees surface pixels. Blend, depth, alpha, cull and
+  * stencil state arrive in Nv2aRenderState.
+  *
+- * ponytail: register-combiner state and texture stages 1-3 are not passed on:
+- * a back end sees stage 0 and the diffuse colour. Extend Nv2aBatch when that
+- * matters rather than adding callbacks.
++ * Full combiner words, four texture stages, palette/border state and unquantized
++ * shader outputs accompany the legacy stage-zero fields. Pointers passed to
++ * draw are valid only for the duration of that callback.
+  */
+ #ifndef NV2A_BACKEND_H
+ #define NV2A_BACKEND_H
+ 
+ #include <stdint.h>
++#include "nv2a_combiner.h"
+ 
+ /* The colour surface being drawn into, in real (anti-aliased) pixels.
+  * aa_sx/aa_sy give the anti-aliasing factor, so width/aa_sx is the logical
+@@ -38,6 +39,8 @@
+     uint32_t pitch;             /* bytes per row */
+     uint32_t bytes_per_pixel;   /* 2 or 4 */
+     uint32_t aa_sx, aa_sy;      /* 1 or 2 each */
++    uint32_t format, clip_x, clip_y;
++    uint32_t clear_x, clear_y, clear_width, clear_height;
+ } Nv2aSurface;
+ 
+ /* A texture as the title programmed it. uv in Nv2aVertex are in texels. */
+@@ -51,6 +54,8 @@
+      * a linear texture) and the raw SET_TEXTURE_FILTER word (MIN in bits
+      * 16-23). A back end that ignores them samples level 0. */
+     uint32_t levels, filter;
++    uint32_t palette, border;
++    uint32_t border_color, cube, valid;
+ } Nv2aTexture;
+ 
+ typedef struct {
+@@ -58,6 +63,8 @@
+     float    rhw;               /* 1/w, 1 for pre-transformed batches */
+     uint32_t diffuse;           /* 0xAARRGGBB */
+     float    u, v;              /* texels */
++    /* Full shader outputs; texture coordinates retain the guest's units/q. */
++    float color0[4], color1[4], texcoord[4][4], fog;
+ } Nv2aVertex;
+ 
+ /* Render state as the title set it, in NV2A's own (OpenGL) enum values:
+@@ -80,6 +87,7 @@
+      * that ignores these draws that pass over the whole surface. */
+     uint32_t stencil_enable, stencil_func, stencil_ref, stencil_func_mask;
+     uint32_t stencil_write_mask, stencil_fail, stencil_zfail, stencil_zpass;
++    uint32_t zeta_pitch, zpass_enable;
+ } Nv2aRenderState;
+ 
+ typedef struct {
+@@ -87,6 +95,9 @@
+     uint32_t           count;
+     const Nv2aTexture *texture;     /* NULL: untextured */
+     const Nv2aRenderState *state;
++    const Nv2aCombiner *combiner;   /* NULL: legacy diffuse/modulate path */
++    const Nv2aTexture *textures;   /* four entries, valid marks bound stages */
++    uint32_t clip_plane_mode, fog_color;
+ } Nv2aBatch;
+ 
+ typedef struct {
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -814,6 +814,19 @@
+     out->bytes_per_pixel = surface_bpp();
+     out->aa_sx           = s_gpu.aa_sx > 1.5f ? 2 : 1;
+     out->aa_sy           = s_gpu.aa_sy > 1.5f ? 2 : 1;
++    out->format          = s_gpu.format;
++    out->clip_x          = s_gpu.clip_x;
++    out->clip_y          = s_gpu.clip_y;
++    out->clear_x         = s_gpu.clip_x;
++    out->clear_y         = s_gpu.clip_y;
++    out->clear_width     = s_gpu.clip_w;
++    out->clear_height    = s_gpu.clip_h;
++    if ((s_gpu.clear_rect_set & 3) == 3) {
++        out->clear_x = s_gpu.clear_rect_h & 0xFFFF;
++        out->clear_y = s_gpu.clear_rect_v & 0xFFFF;
++        out->clear_width = (s_gpu.clear_rect_h >> 16) + 1 - out->clear_x;
++        out->clear_height = (s_gpu.clear_rect_v >> 16) + 1 - out->clear_y;
++    }
+ }
+ 
+ /* Render state in the NV2A's own values, gathered from what the executor
+@@ -847,6 +860,8 @@
+     r->stencil_fail      = s_reg[0x0370 / 4];        /* SET_STENCIL_OP_FAIL */
+     r->stencil_zfail     = s_reg[0x0374 / 4];        /* SET_STENCIL_OP_ZFAIL */
+     r->stencil_zpass     = s_reg[0x0378 / 4];        /* SET_STENCIL_OP_ZPASS */
++    r->zeta_pitch        = s_reg[0x020C / 4] >> 16;
++    r->zpass_enable      = s_gpu.zpass_enable;
+ }
+ 
+ static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb);
+@@ -865,10 +880,12 @@
+     s_gpu.texs[0].color  = tex->color;
+     s_gpu.texs[0].addr_u = 3;
+     s_gpu.texs[0].addr_v = 3;
+-    s_gpu.texs[0].palette = 0;          /* ponytail: no palettised formats */
++    s_gpu.texs[0].palette = tex->palette;
+     s_gpu.texs[0].levels = 1;
+     s_gpu.texs[0].filter = 0;
+-    s_gpu.texs[0].cube   = 0;
++    s_gpu.texs[0].cube   = tex->cube;
++    s_gpu.texs[0].border = tex->border;
++    s_gpu.texs[0].border_color = tex->border_color;
+     s_gpu.texs[0].valid  = 1;
+     xbox_swizzle_layout(&s_gpu.texs[0].layout, tex->width, tex->height);
+     for (y = 0; y < tex->height && ok; y++)
+@@ -2212,6 +2229,8 @@
+     return &s_bverts[s_bcount];
+ }
+ 
++static float fog_factor(float d);
++
+ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
+ {
+     float su = 1.0f, sv = 1.0f;
+@@ -2227,37 +2246,47 @@
+     o->diffuse = pack_color(v->d0);
+     o->u = v->tex[0][0] * su;
+     o->v = v->tex[0][1] * sv;
++    memcpy(o->color0, v->d0, sizeof o->color0);
++    memcpy(o->color1, v->d1, sizeof o->color1);
++    memcpy(o->texcoord, v->tex, sizeof o->texcoord);
++    o->fog = fog_factor(v->fog[0]);
+ }
+ 
+ /* `textured`: the batch carried texture coordinates, so the bound texture is
+  * part of it. */
+-static void backend_flush(int textured)
++static void backend_flush(int textured, int transformed)
+ {
+     Nv2aSurface surf;
+     Nv2aRenderState rs;
+-    Nv2aTexture tex;
++    Nv2aTexture textures[4];
+     Nv2aBatch batch;
++    static int no_rc = -1;
+ 
+     if (!s_bcount)
+         return;
+     current_surface(&surf);
+     current_render_state(&rs);
++    if (no_rc < 0) no_rc = getenv("RECOMP_NO_COMBINERS") != NULL;
++    memset(&batch, 0, sizeof batch);
++    memset(textures, 0, sizeof textures);
+     batch.vertices = s_bverts;
+     batch.count = s_bcount;
+-    batch.texture = NULL;
+     batch.state = &rs;
+-    if (textured && s_gpu.texs[0].valid) {
+-        tex.offset = s_gpu.texs[0].offset;
+-        tex.width  = s_gpu.texs[0].width;
+-        tex.height = s_gpu.texs[0].height;
+-        tex.pitch  = s_gpu.texs[0].pitch;
+-        tex.color  = s_gpu.texs[0].color;
+-        tex.addr_u = s_gpu.texs[0].addr_u;
+-        tex.addr_v = s_gpu.texs[0].addr_v;
+-        tex.levels = s_gpu.texs[0].pitch ? 1 : s_gpu.texs[0].levels;
+-        tex.filter = s_gpu.texs[0].filter;
+-        batch.texture = &tex;
+-    }
++    batch.combiner = transformed && s_gpu.rc_seen && !no_rc ? &s_gpu.rc : NULL;
++    batch.textures = textures;
++    batch.clip_plane_mode = s_gpu.clip_plane_mode;
++    batch.fog_color = s_gpu.fog_color;
++    for (unsigned st=0;st<4;++st) {
++        const Texture *t=&s_gpu.texs[st];
++        Nv2aTexture *out=&textures[st];
++        out->offset=t->offset;out->width=t->width;out->height=t->height;
++        out->pitch=t->pitch;out->color=t->color;
++        out->addr_u=t->addr_u;out->addr_v=t->addr_v;
++        out->levels=t->pitch?1:t->levels;out->filter=t->filter;
++        out->palette=t->palette;out->border=t->border;
++        out->border_color=t->border_color;out->cube=t->cube;out->valid=t->valid;
++    }
++    if (textured && textures[0].valid) batch.texture=&textures[0];
+     s_backend->draw(&surf, &batch);
+     s_gpu.tris_drawn += s_bcount / 3;
+     s_bcount = 0;
+@@ -2302,6 +2331,14 @@
+             o[k].diffuse = vertex_color(ix[k]);
+             o[k].u = textured ? uv[k][0] : 0.0f;
+             o[k].v = textured ? uv[k][1] : 0.0f;
++            nv2a_rc_unpack(o[k].diffuse,o[k].color0);
++            memset(o[k].color1,0,sizeof o[k].color1);
++            for(unsigned st=0;st<4;++st) {
++                float *tc=o[k].texcoord[st];
++                tc[0]=tc[1]=tc[2]=0.0f;tc[3]=1.0f;
++                fetch_attr(st?&s_gpu.attr[9+st]:texcoord_attr(),ix[k],tc);
++            }
++            o[k].fog=1.0f;
+         }
+         s_bcount += 3;
+         return;
+@@ -3570,7 +3607,7 @@
+     /* Compatible batches may share the owned triangle queue. */
+     if (!raster_defer_enabled()) xf_queue_flush();
+     if (backend_draws())
+-        backend_flush(!s_xf_no_tex);
++        backend_flush(!s_xf_no_tex, 1);
+ }
+ 
+ static void raster_batch(void)
+@@ -3654,7 +3691,7 @@
+         break;                             /* points and lines: not yet */
+     }
+     if (backend_draws())
+-        backend_flush(textured);
++        backend_flush(textured, 0);
+ 
+     if (s_gpu.tris_drawn && (s_gpu.tris_drawn % 500) == 0)
+         fprintf(stderr, "  [GPU] %u triangles rasterised\n", s_gpu.tris_drawn);

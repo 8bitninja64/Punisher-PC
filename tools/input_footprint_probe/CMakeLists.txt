@@ -1,0 +1,4 @@
+cmake_minimum_required(VERSION 3.25)
+project(input_footprint_probe LANGUAGES C)
+add_executable(input_footprint_test test.c)
+target_compile_definitions(input_footprint_test PRIVATE _CRT_SECURE_NO_WARNINGS)

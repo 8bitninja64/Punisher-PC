@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.25)
+project(vertex_cpu_probe LANGUAGES C)
+set(KERNEL "${CMAKE_CURRENT_SOURCE_DIR}/../../external/xboxrecomp/src/kernel")
+add_executable(vertex_cpu_probe main.c "${KERNEL}/nv2a_vsh_interp.c")
+target_include_directories(vertex_cpu_probe PRIVATE "${KERNEL}")
+target_compile_definitions(vertex_cpu_probe PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_options(vertex_cpu_probe PRIVATE /O2 /Ob2)

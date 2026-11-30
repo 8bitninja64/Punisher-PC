@@ -1,0 +1,17 @@
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index 21600d3..056d003 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -3380,7 +3380,11 @@ class FunctionTranslator:
+             # too: it arrives with g_eflags, so the variable starts with that
+             # edge's answer.
+             entry = bb.start == start
+-            if (incoming is None and bb.start not in unseen_entries
++            # A zero-only merge cannot answer a sign/overflow consumer.
++            # Let the existing edge planner recover that consumer from each
++            # concrete predecessor instead of leaving constant _flags behind.
++            if ((incoming is None or incoming[0] == "__zf_from_dest")
++                    and bb.start not in unseen_entries
+                     and (not entry or caller_flags)):
+                 plan = _edge_flag_plan(
+                     bb, [*preds[bb.start], None] if entry else preds[bb.start],

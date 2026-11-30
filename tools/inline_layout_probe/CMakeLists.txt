@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.25)
+project(inline_layout_probe C)
+set(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+set(SDK "${ROOT}/external/xboxrecomp")
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/prepare.py" "${CMAKE_CURRENT_BINARY_DIR}/generated" COMMAND_ERROR_IS_FATAL ANY)
+foreach(variant baseline candidate aligned transformed)
+ add_executable(${variant} main.c "${CMAKE_CURRENT_BINARY_DIR}/generated/${variant}.c"
+ "${SDK}/src/kernel/nv2a_vsh_interp.c" "${SDK}/src/kernel/nv2a_combiner.c" "${SDK}/src/kernel/nv2a_flip_hold.c")
+ target_include_directories(${variant} PRIVATE "${ROOT}/src/runtime" "${SDK}/src" "${SDK}/src/kernel" "${SDK}/tests/nv2a_ffp_backend")
+ target_compile_options(${variant} PRIVATE /O2 /Ob2)
+endforeach()

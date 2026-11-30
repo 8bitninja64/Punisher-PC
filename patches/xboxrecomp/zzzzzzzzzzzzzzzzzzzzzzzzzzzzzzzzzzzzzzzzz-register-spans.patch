@@ -1,0 +1,110 @@
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -5463,3 +5463,20 @@
+         s_unhandled_slot[(s_unhandled[i].method & 0x1FFC) / 4] = (uint16_t)(i + 1);
+     fflush(stderr);
+ }
++
++/* Qualified opt-in packet path: only model-view/inverse-model-view register storage.
++ * No software methods, constants, composite matrix, geometry or fences.
++ * Return zero without side effects when the entire span is not eligible. */
++unsigned nv2a_pb_exec_register_span(unsigned subch,unsigned method,const uint32_t *words,unsigned count) {
++    if(subch || !words || !count || (method&3) || method<0x480 || method>=0x680 ||
++       count>(0x680-method)/4 || s_ftrace || gpu_verbose())return 0;
++    /* Retain initialization and the pre-mutation queued-work drain. Subsequent
++     * plain register stores cannot enqueue work or invoke a title callback. */
++    nv2a_pb_exec_method(0,method,words[0]);
++    for(unsigned i=1;i<count;++i) {
++        uint32_t m=method+i*4, value=words[i];
++        s_reg[m/4]=value;
++        note_unhandled(m,value); /* Keep the existing diagnostic accounting. */
++    }
++    return count;
++}
+diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -1,3 +1,5 @@
++static int register_span_enabled=-1,register_span_audit=-1;
++static unsigned long long register_span_packets,register_span_words;
+ /*
+  * Read-only survey of the pushbuffer a title submits.
+  *
+@@ -166,6 +168,9 @@
+ 
+ void nv2a_pb_scan_report(void)
+ {
++    if(register_span_audit>0)fprintf(stderr,"[REGISTER SPANS] enabled=%d declared_packets=%llu declared_words=%llu\n",
++        register_span_enabled,register_span_packets,register_span_words);
++
+     int i;
+ 
+     if (s_exec_enabled > 0) {
+@@ -290,7 +295,40 @@
+  * executor, up to PUT. */
+ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
+ {
++    if(register_span_enabled<0) {
++        const char *option=getenv("PUNISHER_REGISTER_SPANS");
++        register_span_enabled=option && !strcmp(option,"1");
++        option=getenv("PUNISHER_REGISTER_SPAN_AUDIT");
++        register_span_audit=option && !strcmp(option,"1");
++    }
++    /* Count whole declared packets once, including packets split at PUT.
++     * This is volume evidence, not measured-frame timing or delivered words. */
++    if(register_span_audit && s_exec_enabled && !s_pend_noninc && !s_pend_subch &&
++       !s_pend_i && s_pend_left>=2 && s_pend_method>=0x480 && s_pend_method<0x680 &&
++       s_pend_left<=(0x680-s_pend_method)/4 && s_get!=put) {
++        ++register_span_packets;register_span_words+=s_pend_left;
++    }
++
+     while (s_pend_left && s_get < PB_RAM_BYTES && s_get != put) {
++        /* Opt-in plain matrix-register packet path. Never cross PUT, RAM, a packet or
++         * the explicitly supported plain-register range. */
++        if(register_span_enabled && s_exec_enabled && !s_pend_noninc && s_pend_subch==0) {
++            uint32_t method=s_pend_method+s_pend_i*4;
++            if(method>=0x480 && method<0x680) {
++                uint32_t available=(PB_RAM_BYTES-s_get)/4;
++                if(put>=s_get && (put-s_get)/4<available)available=(put-s_get)/4;
++                if(s_pend_left<available)available=s_pend_left;
++                if((0x680-method)/4<available)available=(0x680-method)/4;
++                extern unsigned nv2a_pb_exec_register_span(unsigned,unsigned,const uint32_t*,unsigned);
++                unsigned done=available>1?nv2a_pb_exec_register_span(0,method,(const uint32_t*)(mem+(0x80000000u|s_get)),available):0;
++                if(done) {
++                    if(s_scan_enabled)for(unsigned i=0;i<done;++i)note(0,method+i*4);
++                    s_get=(s_get+done*4)&PB_PHYS_MASK;s_pend_i+=done;
++                    s_pend_left-=done;*words+=done;continue;
++                }
++            }
++        }
++
+         uint32_t m = s_pend_noninc ? s_pend_method : s_pend_method + s_pend_i * 4;
+         uint32_t param = *(const uint32_t *)(mem + (0x80000000u | s_get));
+ 
+@@ -589,3 +627,4 @@
+     s_tot_jumps += jumps;
+     s_tot_segments++;
+ }
++
+diff --git a/src/kernel/nv2a_backend.h b/src/kernel/nv2a_backend.h
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -203,4 +203,7 @@
+ /* Optional title/XDK software-method handler. Return nonzero only if handled. */
+ void nv2a_pb_set_software_method_handler(int (*handler)(uint32_t));
+ 
++/* Qualified plain matrix-register span, or zero without side effects. */
++unsigned nv2a_pb_exec_register_span(unsigned subch,unsigned method,const uint32_t *words,unsigned count);
++
+ #endif /* NV2A_BACKEND_H */
+diff --git a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
+--- a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
++++ b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
+@@ -271,3 +271,6 @@
+         printf("nv2a pushbuffer walk: ok\n");
+     return s_fail;
+ }
++
++/* This delivery fixture records every scalar method; batching is tested separately. */
++unsigned nv2a_pb_exec_register_span(unsigned s,unsigned m,const uint32_t *p,unsigned n){(void)s;(void)m;(void)p;(void)n;return 0;}

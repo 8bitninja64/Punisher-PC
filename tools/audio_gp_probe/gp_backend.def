@@ -1,0 +1,3 @@
+LIBRARY punisher_gp_jit
+EXPORTS
+    punisher_gp_get_api

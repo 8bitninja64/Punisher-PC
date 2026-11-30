@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.25)
+project(ordinary_index_probe LANGUAGES CXX)
+add_executable(ordinary_index_probe main.cpp)
+target_compile_features(ordinary_index_probe PRIVATE cxx_std_17)
+target_compile_definitions(ordinary_index_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(ordinary_index_probe PRIVATE /O2 /Ob2)
+target_link_libraries(ordinary_index_probe PRIVATE d3d11 dxgi d3dcompiler)

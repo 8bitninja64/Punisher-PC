@@ -1,0 +1,24 @@
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -4785,7 +4785,9 @@
+  */
+ HANDLE xbox_QueryContiguousAliases(void **physical, void **tiled, size_t *bytes)
+ {
+-#if defined(_WIN32)
++    /* POSIX too: the contiguous section is a memfd mapping there and the
++     * tiled window a second view of it (layout_map_view), so the catalog
++     * means the same thing on both. */
+     size_t span = xbox_TiledApertureSize();
+     if (!physical || !tiled || !bytes || !g_contig_mapping ||
+         g_contig_memory != (void *)(uintptr_t)(XBOX_CONTIG_BASE + g_memory_offset) ||
+@@ -4794,10 +4796,6 @@
+     if (span > XBOX_CONTIG_SIZE) span = XBOX_CONTIG_SIZE;
+     *physical = g_contig_memory; *tiled = g_tiled_view; *bytes = span;
+     return g_contig_mapping;
+-#else
+-    (void)physical; (void)tiled; (void)bytes;
+-    return NULL;
+-#endif
+ }
+ 
+ /* Native kernel I/O does not necessarily raise a user-mode access fault.

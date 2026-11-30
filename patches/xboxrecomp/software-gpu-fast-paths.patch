@@ -1,0 +1,94 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -31,6 +31,7 @@
+ #include <string.h>
+ #include <time.h>
+ #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
++#include "nv2a_texture_wrap.h"
+ #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
+ #include "nv2a_flip_hold.h"
+ #include "platform/host_time.h"   /* xbox_HostNowNs */
+@@ -1117,16 +1118,7 @@
+     /* Coordinates are signed: a bilinear tap one texel left of or above
+      * texel 0 is -1, which must wrap to the far edge or clamp to 0 -- as an
+      * unsigned value it clamped to the far edge instead. */
+-    int32_t sc = (int32_t)c, n = (int32_t)size;
+-    if (!size)
+-        return 0;
+-    if (mode == 1)                         /* wrap */
+-        return (uint32_t)(((sc % n) + n) % n);
+-    if (mode == 2) {                       /* mirror */
+-        int32_t m = ((sc % (2 * n)) + 2 * n) % (2 * n);
+-        return (uint32_t)(m < n ? m : 2 * n - 1 - m);
+-    }
+-    return sc < 0 ? 0u : (sc >= n ? size - 1 : c);   /* clamp, and the rest */
++    return nv2a_wrap_coord(c, size, mode);
+ }
+ 
+ static uint32_t expand(uint32_t v, uint32_t bits)
+diff --git a/src/d3d/d3d8_swizzle.h b/src/d3d/d3d8_swizzle.h
+index 281b4d2..ee5da57 100644
+--- a/src/d3d/d3d8_swizzle.h
++++ b/src/d3d/d3d8_swizzle.h
+@@ -126,6 +126,25 @@ static inline uint32_t swizzle_offset(uint32_t x, uint32_t y,
+ {
+     uint32_t mask_x, mask_y;
+ 
++    /* Power-of-two rectangles interleave the shared low bits, then append
++     * the remaining bits of the longer axis. Keep the general deposit path
++     * for other dimensions. No texture data is cached here. */
++    if (width && height && !(width & (width - 1u)) &&
++        !(height & (height - 1u)) && width <= 65536u && height <= 65536u) {
++        uint32_t m = width < height ? width : height, low = m - 1u;
++        uint32_t high = width > height ? (x & (width - 1u) & ~low)
++                                      : (y & (height - 1u) & ~low);
++        unsigned shift = 0;
++        uint32_t bits = m;
++        if (bits >= 65536u) { shift += 16; bits >>= 16; }
++        if (bits >= 256u) { shift += 8; bits >>= 8; }
++        if (bits >= 16u) { shift += 4; bits >>= 4; }
++        if (bits >= 4u) { shift += 2; bits >>= 2; }
++        if (bits >= 2u) shift++;
++        return swizzle_spread(x & low) | (swizzle_spread(y & low) << 1)
++             | (high << shift);
++    }
++
+     xbox_swizzle_masks(width, height, &mask_x, &mask_y);
+     return swizzle_deposit(x, mask_x) | swizzle_deposit(y, mask_y);
+ }
+diff --git a/src/kernel/nv2a_combiner.c b/src/kernel/nv2a_combiner.c
+index 0113446..af0413a 100644
+--- a/src/kernel/nv2a_combiner.c
++++ b/src/kernel/nv2a_combiner.c
+@@ -102,6 +102,31 @@ void nv2a_rc_eval(const Nv2aCombiner *rc, const float v0[4],
+     uint32_t n = rc->control & 0xFF, flags = rc->control >> 8, s;
+     int i;
+ 
++#ifndef NV2A_RC_DISABLE_FAST
++    /* Common fixed-function forms: diffuse, texture*diffuse, and twice that
++     * RGB product. Match the complete live instruction words; everything else
++     * retains the general register-machine evaluator below. */
++    if (n == 1 && rc->final0 == 0x0000000Cu && rc->final1 == 0x00001C80u &&
++        rc->alpha_ocw[0] == 0x00000C00u) {
++        int modulate = rc->color_icw[0] == 0x08040000u &&
++                       rc->alpha_icw[0] == 0x18140000u;
++        int diffuse = rc->color_icw[0] == 0x04200000u &&
++                      rc->alpha_icw[0] == 0x14200000u;
++        uint32_t ocw = rc->color_ocw[0];
++        if ((modulate && (ocw == 0x00000C00u || ocw == 0x00010C00u)) ||
++            (diffuse && ocw == 0x00000C00u)) {
++            for (i = 0; i < 4; ++i) {
++                float value = v0[i] < 0.0f ? 0.0f : v0[i];
++                if (modulate) value = (t[0][i] < 0.0f ? 0.0f : t[0][i]) * value;
++                value += 0.0f;
++                if (i < 3 && ocw == 0x00010C00u) value *= 2.0f;
++                out[i] = clampf(value, 0.0f, 1.0f);
++            }
++            return;
++        }
++    }
++#endif
++
+     if (n > 8)
+         n = 8;
+     /* Only the registers a program can read before writing need a value:

@@ -1,0 +1,13 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3870,7 +3870,9 @@
+         }
+     }
+ 
+-    if (getenv("RECOMP_PB_EXEC_VERBOSE")) {
++    static int batch_verbose = -1;
++    if (batch_verbose < 0) batch_verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
++    if (batch_verbose) {
+         static int shown;
+         if (shown++ < 6) {
+             fprintf(stderr, "  [GPU] prim %u, %u indices, pos attr:"

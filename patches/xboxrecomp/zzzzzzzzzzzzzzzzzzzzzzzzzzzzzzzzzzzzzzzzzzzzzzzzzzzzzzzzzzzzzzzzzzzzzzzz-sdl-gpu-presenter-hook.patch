@@ -1,0 +1,152 @@
+--- a/src/video/fb_present_sdl.c
++++ b/src/video/fb_present_sdl.c
+@@ -77,6 +77,21 @@
+ static volatile int    s_in_present;         /* executor inside Present */
+ static volatile uint32_t s_fb_va, s_fb_pitch; /* AvSetDisplayMode surface */
+ 
++/* Optional GPU presenter: a host renderer that presents on its own GPU device
++ * (the project's D3D11 renderer on DXVK-native). With RECOMP_D3D_PRESENT=1 and
++ * g_fb_sdl_gpu_present set before the window opens, the window is created for
++ * Vulkan, no SDL renderer is made, and every frame goes through the hook:
++ *   g_fb_gpu_frame (as on Windows, gpu_present.h): at a flip, the renderer
++ *     takes a GPU-owned frame itself; the window is then told "GPU frame";
++ *   g_fb_sdl_gpu_present(window, pixels, bpp, w, h, vsync): show the latest
++ *     GPU frame (pixels NULL) or these CPU pixels (2 or 4 bytes per pixel);
++ *     returns 1 when it presented, | 2 when its overlay wants redraws.
++ * NULL by default: nothing changes. */
++int (*g_fb_gpu_frame)(uint32_t, uint32_t, uint32_t, uint32_t, void **) = NULL;
++int (*g_fb_sdl_gpu_present)(SDL_Window *window, const void *pixels, uint32_t bpp,
++                            uint32_t width, uint32_t height, int vsync) = NULL;
++static volatile int s_gpu_mode;              /* window presents through the hook */
++
+ /* Counted at the flip, read once a second for the title bar. */
+ static uint64_t s_flips;
+ static uint32_t s_frame_draws;
+@@ -161,8 +176,13 @@
+     if (!__atomic_load_n(&s_running, __ATOMIC_SEQ_CST) || !fb_va || !pitch)
+         return;
+     __atomic_add_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
+-    if (__atomic_load_n(&s_running, __ATOMIC_SEQ_CST))
+-        present_copy(fb_va, pitch);
++    if (__atomic_load_n(&s_running, __ATOMIC_SEQ_CST)) {
++        void *handle = NULL;
++        if (s_gpu_mode && g_fb_gpu_frame && g_fb_gpu_frame(fb_va, pitch, FB_W, FB_H, &handle))
++            publish(0);                      /* bpp 0: the renderer holds this frame */
++        else
++            present_copy(fb_va, pitch);
++    }
+     __atomic_sub_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
+ }
+ 
+@@ -318,13 +338,19 @@
+     if (env_on("RECOMP_FULLSCREEN"))
+         window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+ 
++    s_gpu_mode = g_fb_sdl_gpu_present && env_on("RECOMP_D3D_PRESENT");
++    if (s_gpu_mode)
++        window_flags |= SDL_WINDOW_VULKAN;
+     win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                            (int)xbox_display_width(FB_W, FB_H) * scale, (int)FB_H * scale,
+                            window_flags);
+-    ren = win ? SDL_CreateRenderer(win, -1,
++    ren = win && !s_gpu_mode ? SDL_CreateRenderer(win, -1,
+                                    vsync ? SDL_RENDERER_PRESENTVSYNC : 0)
+               : NULL;
+-    if (!ren) {
++    if (s_gpu_mode && win)
++        fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u, GPU presenter, vsync %s);"
++                " guest runs on a pthread\n", FB_W, FB_H, vsync ? "on" : "off");
++    if (!ren && !(s_gpu_mode && win)) {
+         fprintf(stderr, "  [FBWIN] SDL window/renderer failed (%s); running headless\n",
+                 SDL_GetError());
+         if (win)
+@@ -332,8 +358,9 @@
+         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
+         return guest_main();
+     }
+-    SDL_RenderSetLogicalSize(ren, (int)xbox_display_width(FB_W, FB_H), (int)FB_H);
+-    {
++    if (ren)
++        SDL_RenderSetLogicalSize(ren, (int)xbox_display_width(FB_W, FB_H), (int)FB_H);
++    if (ren) {
+         SDL_RendererInfo ri;
+         if (SDL_GetRendererInfo(ren, &ri) == 0)
+             fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u, SDL %s renderer,"
+@@ -344,7 +371,8 @@
+     s_guest_done_event = SDL_RegisterEvents(2);
+     if (s_guest_done_event == (Uint32)-1) {
+         fprintf(stderr, "  [FBWIN] SDL_RegisterEvents failed; running headless\n");
+-        SDL_DestroyRenderer(ren);
++        if (ren)
++            SDL_DestroyRenderer(ren);
+         SDL_DestroyWindow(win);
+         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
+         return guest_main();
+@@ -360,7 +388,8 @@
+         fprintf(stderr, "  [FBWIN] cannot start the guest thread; running headless\n");
+         s_running = 0;
+         xbox_InputSetMainPump(0);
+-        SDL_DestroyRenderer(ren);
++        if (ren)
++            SDL_DestroyRenderer(ren);
+         SDL_DestroyWindow(win);
+         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
+         return guest_main();
+@@ -371,6 +400,7 @@
+         uint64_t seq, now;
+         const uint8_t *px = NULL;
+         uint32_t bpp = 0, pitch = 0;
++        int gpu_frame = 0;
+ 
+         /* Before the first flip, poll at the display rate: the window then
+          * reads the display surface itself. After, the flip's event wakes
+@@ -411,6 +441,10 @@
+             px = s_slot[s_front].px;
+             bpp = s_slot[s_front].bpp;
+             pitch = FB_W * bpp;
++            if (bpp == 0) {                  /* a GPU frame the renderer holds */
++                px = NULL;
++                gpu_frame = 1;
++            }
+         } else if (!shown_seq && s_fb_va && s_fb_pitch) {
+             /* No flip yet: the display surface, as the GDI window reads it. */
+             bpp = s_fb_pitch / FB_W;
+@@ -418,6 +452,16 @@
+             if (bpp == 2 || bpp == 4)
+                 px = (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
+         }
++        if (s_gpu_mode) {
++            /* A new GPU frame, new CPU pixels, or the overlay redrawing. */
++            if (px || gpu_frame || overlay_busy || dirty) {
++                int r = g_fb_sdl_gpu_present(win, px, bpp, FB_W, FB_H, vsync);
++                overlay_busy = (r & 2) != 0;
++                if (r & 1)
++                    dirty = 0;
++            }
++            px = NULL;
++        }
+         if (px) {
+             if (!tex || bpp != tex_bpp) {
+                 if (tex)
+@@ -432,9 +476,9 @@
+                 SDL_UpdateTexture(tex, NULL, px, (int)pitch);
+             dirty = 1;
+         }
+-        if (overlay_busy)
++        if (overlay_busy && !s_gpu_mode)
+             dirty = 1;
+-        if (dirty) {
++        if (dirty && !s_gpu_mode) {
+             dirty = 0;
+             SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+             SDL_RenderClear(ren);
+@@ -483,7 +527,8 @@
+      * start calling SDL_GameControllerUpdate while SDL goes down. */
+     if (tex)
+         SDL_DestroyTexture(tex);
+-    SDL_DestroyRenderer(ren);
++    if (ren)
++        SDL_DestroyRenderer(ren);
+     SDL_DestroyWindow(win);
+     if (!xbox_InputAnyOpen())
+         SDL_Quit();

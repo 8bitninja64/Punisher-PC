@@ -1,0 +1,61 @@
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index a5ea9cc..a9af473 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -42,6 +42,7 @@
+  * Morton order, not a second one that can disagree with it. */
+ #include "../d3d/d3d8_swizzle.h"
+ #include "nv2a_vsh_interp.h"
++#include "nv2a_skinning.h"
+ #include "nv2a_combiner.h"
+ #include "nv2a_backend.h"
+ #if defined(_WIN32)
+@@ -1906,7 +1911,7 @@ static int batch_is_ffp(void)
+  *
+  * ponytail: normals go through the model-view matrix itself rather than the
+  * inverse transpose (exact for rotations and uniform scale), no specular, no
+- * spot cones, no back-face colours, no skinning. Add them when a mesh looks
++ * spot cones, no back-face colours. Add them when a mesh looks
+  * wrong rather than dark. */
+ #define NV_LIGHTS 8
+ 
+@@ -1957,6 +1962,19 @@ static int lit_color(uint32_t index, float out[4])
+         n[i] = mv[4 * i] * nrm[0] + mv[4 * i + 1] * nrm[1]
+              + mv[4 * i + 2] * nrm[2];
+     }
++    {
++        unsigned skin = s_reg[0x0328 / 4];
++        if (skin >= 1 && skin <= 6) {
++            float weights[4], eye[4], normal[4];
++            if (s_gpu.attr[1].size) fetch_attr(&s_gpu.attr[1], index, weights);
++            else memcpy(weights, s_gpu.imm_attr[1], sizeof weights);
++            nv2a_skin_transform(skin, mv, pos, weights, eye);
++            nrm[3] = 0.0f;
++            nv2a_skin_transform(skin, (const float *)&s_reg[0x0580 / 4],
++                                nrm, weights, normal);
++            for (i = 0; i < 3; i++) { e[i] = eye[i]; n[i] = normal[i]; }
++        }
++    }
+     len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+     if (len > 1e-8f) { n[0] /= len; n[1] /= len; n[2] /= len; }
+     /* Optional (RECOMP_FFP_FLIP_NORMALS): light the side the viewer sees.
+@@ -2027,6 +2045,19 @@ static int ffp_vertex(uint32_t index, Nv2aVshOutput *out)
+ 
+     if (!fetch_attr(&s_gpu.attr[0], index, in))
+         return 0;
++    /* With skinning enabled, CMAT projects the weighted eye-space position;
++     * it no longer includes a single object's model-view transform. */
++    {
++        unsigned skin = s_reg[0x0328 / 4];
++        if (skin >= 1 && skin <= 6) {
++            float weights[4], eye[4];
++            if (s_gpu.attr[1].size) fetch_attr(&s_gpu.attr[1], index, weights);
++            else memcpy(weights, s_gpu.imm_attr[1], sizeof weights);
++            nv2a_skin_transform(skin, (const float *)&s_reg[0x0480 / 4],
++                                in, weights, eye);
++            memcpy(in, eye, sizeof in);
++        }
++    }
+     for (i = 0; i < 4; i++)
+         clip[i] = m[4 * i] * in[0] + m[4 * i + 1] * in[1]
+                 + m[4 * i + 2] * in[2] + m[4 * i + 3] * in[3];

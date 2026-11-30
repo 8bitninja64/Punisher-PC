@@ -1,0 +1,71 @@
+--- a/src/video/gpu_present.c
++++ b/src/video/gpu_present.c
+@@ -37,6 +37,9 @@
+ static ID3D11PixelShader        *s_ps;
+ static HWND                      s_hwnd;
+ static uint32_t                  s_w, s_h;      /* frame size */
++static uint32_t                  s_fw, s_fh;    /* s_frame's size: s_w x s_h, or a
++                                                 * larger hand-off frame rendered
++                                                 * above the guest resolution */
+ static uint32_t                  s_bw, s_bh;    /* back buffer (client) size */
+ static int                       s_vsync = 1;
+ 
+@@ -197,6 +200,7 @@
+     }
+     ID3D10Blob_Release(vsb);
+     ID3D10Blob_Release(psb);
++    s_fw = width; s_fh = height;
+     fprintf(stderr, "  [D3D] presenting through D3D11 (%ux%u frame, vsync %s, %s filter)\n",
+             width, height, s_vsync ? "on" : "off",
+             smp.Filter == D3D11_FILTER_MIN_MAG_MIP_POINT ? "point" : "linear");
+@@ -208,9 +212,28 @@
+  * itself instead of spinning. The pixels are read before this returns. */
+ static int draw_frame(void);
+ 
++/* (Re)create s_frame and its view at w x h. */
++static int ensure_frame(uint32_t w, uint32_t h)
++{
++    D3D11_TEXTURE2D_DESC td;
++    if (s_frame && s_fw == w && s_fh == h)
++        return 1;
++    if (s_srv) { ID3D11ShaderResourceView_Release(s_srv); s_srv = NULL; }
++    if (s_frame) { ID3D11Texture2D_Release(s_frame); s_frame = NULL; }
++    ZeroMemory(&td, sizeof td);
++    td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
++    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
++    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_frame))
++            || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_frame, NULL, &s_srv)))
++        return 0;
++    s_fw = w; s_fh = h;
++    return 1;
++}
++
+ int gpu_present_frame(const uint32_t *pixels)
+ {
+-    if (!s_rtv || !pixels)
++    if (!s_rtv || !pixels || !ensure_frame(s_w, s_h))
+         return 0;
+     ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_frame, 0, NULL,
+                                           pixels, s_w * 4, 0);
+@@ -249,7 +272,9 @@
+             return 0;
+         }
+         ID3D11Texture2D_GetDesc(s_shared_tex[i], &d);
+-        if (d.Width != s_w || d.Height != s_h || d.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
++        /* The guest frame, or an integer multiple of it (render scale). */
++        if (d.Width < s_w || d.Height < s_h || d.Width % s_w || d.Height % s_h
++                || d.Width / s_w != d.Height / s_h || d.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+             IDXGIKeyedMutex_Release(s_shared_mutex[i]); s_shared_mutex[i] = NULL;
+             ID3D11Texture2D_Release(s_shared_tex[i]); s_shared_tex[i] = NULL;
+             return 0;
+@@ -257,6 +282,9 @@
+         s_shared_handle[i] = handle;
+         slot = i;
+     }
++    ID3D11Texture2D_GetDesc(s_shared_tex[slot], &d);
++    if (!ensure_frame(d.Width, d.Height))
++        return 0;
+     {
+         HRESULT hr = IDXGIKeyedMutex_AcquireSync(s_shared_mutex[slot], 0, 1000);
+         if (hr != S_OK) {

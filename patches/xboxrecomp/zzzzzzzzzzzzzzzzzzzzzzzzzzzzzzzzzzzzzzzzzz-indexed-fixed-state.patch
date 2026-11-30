@@ -1,0 +1,76 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -1,3 +1,4 @@
++static int fixed_state_cache_enabled,fixed_state_dirty=1;
+ /**
+  * Execute the parts of the title's pushbuffer that produce visible pixels.
+  *
+@@ -805,7 +806,11 @@
+ static int s_program_compact;
+ static int (*s_fixed_draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aFixedBatch *);
+ static uint32_t s_fixed_min_vertices;
+-void nv2a_backend_register_fixed_callback(int (*draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aFixedBatch *), uint32_t minimum_vertices) { s_fixed_draw=draw; s_fixed_min_vertices=minimum_vertices; }
++void nv2a_backend_register_fixed_callback(int (*draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aFixedBatch *), uint32_t minimum_vertices) {
++    const char *trial=getenv("PUNISHER_FIXED_STATE_BATCHES");
++    fixed_state_cache_enabled=trial&&trial[0]=='1';fixed_state_dirty=1;
++    s_fixed_draw=draw;s_fixed_min_vertices=minimum_vertices;
++}
+ void nv2a_backend_register_program_callback(int (*draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *)) { s_program_draw=draw; s_program_compact=0; }
+ void nv2a_backend_register_compact_program_callback(int (*draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *)) { s_program_draw=draw; s_program_compact=1; }
+ void nv2a_backend_register_execution_callbacks(void (*submit)(void),
+@@ -3564,9 +3569,23 @@
+         cache_index[hash]=index;cache_slot[hash]=vertices;vertex_indices[vertices]=index;stream[i]=vertices++;
+     }
+     if(vertices<s_fixed_min_vertices)return 0;
++    if(!fixed_state_cache_enabled){
+     nv2a_fixed_state(constants,s_reg,s_gpu.composite,nv2a_vsh_constant(59),s_gpu.aa_sx,s_gpu.aa_sy,ffp_flip_normals());
+     for(unsigned row=0;row<NV2A_FIXED_CONSTANTS;++row)if(row!=6)
+         for(unsigned k=0;k<4;++k)if(!isfinite(constants[row][k]))return 0;
++    }else{
++        static float state_cache[NV2A_FIXED_CONSTANTS][4],last_composite[16],last_offset[4],last_aa[2];
++        static int state_valid,last_flip=-1;int flip=ffp_flip_normals();const float *offset=nv2a_vsh_constant(59);
++        if(fixed_state_dirty||memcmp(last_composite,s_gpu.composite,64)||memcmp(last_offset,offset,16)||last_aa[0]!=s_gpu.aa_sx||last_aa[1]!=s_gpu.aa_sy||last_flip!=flip){
++            nv2a_fixed_state(state_cache,s_reg,s_gpu.composite,offset,s_gpu.aa_sx,s_gpu.aa_sy,flip);state_valid=1;
++            for(unsigned row=0;row<NV2A_FIXED_CONSTANTS;++row)if(row!=6)for(unsigned k=0;k<4;++k)if(!isfinite(state_cache[row][k]))state_valid=0;
++            memcpy(last_composite,s_gpu.composite,64);memcpy(last_offset,offset,16);last_aa[0]=s_gpu.aa_sx;last_aa[1]=s_gpu.aa_sy;last_flip=flip;fixed_state_dirty=0;
++        }
++        {static int verify=-1;if(verify<0)verify=getenv("PUNISHER_FIXED_STATE_CACHE_TEST")!=NULL;
++         if(verify){float reference[NV2A_FIXED_CONSTANTS][4];nv2a_fixed_state(reference,s_reg,s_gpu.composite,offset,s_gpu.aa_sx,s_gpu.aa_sy,flip);
++          if(memcmp(reference,state_cache,sizeof reference)){fprintf(stderr,"fixed shared-state exact mismatch\n");exit(92);}}}
++        if(!state_valid)return 0;memcpy(constants,state_cache,sizeof state_cache);
++    }
+     if(!inputs)inputs=malloc(21844u*sizeof *inputs);if(!inputs)return 0;
+     for(uint32_t vertex=0;vertex<vertices;++vertex){uint32_t index=vertex_indices[vertex];
+         float (*v)[4]=inputs[vertex];float position[4];uint32_t flags=1;
+@@ -4618,6 +4637,7 @@
+     if (!on || !s_exec_inited)
+         return 0;
+     s_reg[(method & 0x1FFCu) / 4] = param;
++    if(fixed_state_cache_enabled && method<0x1700)fixed_state_dirty=1;
+     nv2a_vsh_constant_word(param);
+     return 1;
+ }
+@@ -4629,6 +4649,7 @@
+ 
+ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+ {
++    if(fixed_state_cache_enabled && method<0x1700)fixed_state_dirty=1;
+     if (subch != 0 || !raster_geometry_method(method)) nv2a_pb_exec_flush();
+     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
+      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
+@@ -4660,6 +4681,7 @@
+     }
+     if (subch == 0)                        /* the 3D class's register file */
+         s_reg[(method & 0x1FFCu) / 4] = param;
++    if(fixed_state_cache_enabled && method<0x1700)fixed_state_dirty=1;
+     /* Bring-up: the first parameters each surface method carries. A wrong
+      * pitch or clip is indistinguishable from a method never arriving unless
+      * the values are visible. Cached: this runs for every method, and an
+@@ -5476,6 +5498,7 @@
+     for(unsigned i=1;i<count;++i) {
+         uint32_t m=method+i*4, value=words[i];
+         s_reg[m/4]=value;
++    if(fixed_state_cache_enabled)fixed_state_dirty=1;
+         note_unhandled(m,value); /* Keep the existing diagnostic accounting. */
+     }
+     return count;

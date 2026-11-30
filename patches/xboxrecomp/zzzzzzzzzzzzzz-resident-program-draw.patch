@@ -1,0 +1,140 @@
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -109,6 +109,20 @@
+     void (*flip)(void);
+ } Nv2aBackend;
+ 
++/* Optional GPU-resident programmable triangle-list path. All pointers are
++ * borrowed only for the callback. Return zero without drawing for CPU fallback. */
++typedef struct {
++    const uint32_t *program;
++    uint32_t instructions;
++    const float (*constants)[4];
++    const float (*inputs)[16][4];
++    uint32_t count;
++    float scale[4]; /* AA x/y, near-plane offset, near-plane enable */
++    float legacy[4]; /* texel-space legacy U/V scale */
++} Nv2aProgramBatch;
++void nv2a_backend_register_program_callback(int (*draw)(const Nv2aSurface *,
++    const Nv2aBatch *, const Nv2aProgramBatch *));
++
+ /* Register (or, with NULL, remove) the back end. Call before the title starts
+  * submitting work; the executor must also be enabled (RECOMP_PB_EXEC). */
+ void nv2a_backend_register(const Nv2aBackend *backend);
+--- a/src/kernel/nv2a_vsh_interp.h
++++ b/src/kernel/nv2a_vsh_interp.h
+@@ -56,6 +56,8 @@
+ /* One component of a constant, raw bits: the viewport methods write c[58]
+  * (scale) and c[59] (offset) a word at a time rather than via _CONSTANT. */
+ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word);
++/* Snapshot only side-effect-free, terminated programs for resident execution. */
++uint32_t nv2a_vsh_export(uint32_t program[136][4], float constants[192][4]);
+ void nv2a_vsh_snapshot(const char *path, const float in[NV2A_VSH_INPUTS][4]);
+ void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4]);
+ 
+--- a/src/kernel/nv2a_vsh_interp.c
++++ b/src/kernel/nv2a_vsh_interp.c
+@@ -772,3 +772,13 @@
+     }
+     return result;
+ }
++
++uint32_t nv2a_vsh_export(uint32_t program[136][4], float constants[192][4]) {
++    uint32_t n=0,slot;
++    if(s_cxt_write || s_start_slot>=NV2A_VSH_SLOTS)return 0;
++    for(slot=s_start_slot;slot<NV2A_VSH_SLOTS;++slot) {
++        memcpy(program[n++],s_program[slot],16);
++        if(s_program[slot][3]&1u) { memcpy(constants,s_const,sizeof s_const);return n; }
++    }
++    return 0;
++}
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -800,6 +800,8 @@
+ static void (*s_backend_present_sync)(void);
+ static void (*s_backend_submit)(void), (*s_backend_finish)(void);
+ static uint32_t (*s_backend_zpass)(int);
++static int (*s_program_draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *);
++void nv2a_backend_register_program_callback(int (*draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *)) { s_program_draw=draw; }
+ void nv2a_backend_register_execution_callbacks(void (*submit)(void),
+     void (*finish)(void), uint32_t (*zpass)(int))
+ {
+@@ -810,6 +812,7 @@
+                                              void (*present_sync)(void))
+ {
+     s_backend = backend;
++    s_program_draw = NULL;
+     nv2a_backend_register_execution_callbacks(NULL,NULL,NULL);
+     s_backend_present_sync = backend ? present_sync : NULL;
+ }
+@@ -3489,8 +3492,70 @@
+     s_xf_o[2] = of[2];
+ }
+ 
++static int try_program_backend(void) {
++    static float (*inputs)[16][4];
++    uint32_t program[136][4], instructions, count=0, n=s_gpu.idx_count;
++    float constants[192][4];
++    Nv2aProgramBatch raw;
++    Nv2aSurface surf; Nv2aRenderState rs; Nv2aTexture textures[4]; Nv2aBatch batch;
++    static int no_rc=-1;
++    /* Fog and diagnostic capture retain the independently verified CPU path. */
++    if(!s_program_draw || s_gpu.fog_enable || s_reg[0x1E98/4] || getenv("PUNISHER_VERTEX_CAPTURE"))return 0;
++    if(s_gpu.prim!=NV_PRIM_TRIANGLES && s_gpu.prim!=NV_PRIM_TRIANGLE_STRIP && s_gpu.prim!=NV_PRIM_TRIANGLE_FAN)return 0;
++    if(n<3 || n>21844)return 0;
++    instructions=nv2a_vsh_export(program,constants);if(!instructions)return 0;
++    if(!inputs)inputs=malloc(65532u*sizeof *inputs);if(!inputs)return 0;
++    for(uint32_t i=0;i+2<n;i+=(s_gpu.prim==NV_PRIM_TRIANGLES?3:1)) {
++        uint32_t slots[3]={i,i+1,i+2};
++        if(s_gpu.prim==NV_PRIM_TRIANGLE_FAN){slots[0]=0;slots[1]=i+1;}
++        if(s_gpu.prim==NV_PRIM_TRIANGLE_STRIP && (i&1) && strip_alt_winding()){slots[0]=i+1;slots[1]=i;}
++        for(unsigned k=0;k<3;++k) {
++            uint32_t index=s_gpu.idx[slots[k]];
++            for(unsigned attr=0;attr<16;++attr) {
++                if(!s_gpu.attr[attr].size && attr<NV_VERTEX_ATTRS)memcpy(inputs[count][attr],s_gpu.imm_attr[attr],16);
++                else fetch_attr(&s_gpu.attr[attr],index,inputs[count][attr]);
++            }
++            ++count;
++        }
++    }
++    memset(&raw,0,sizeof raw);raw.program=&program[0][0];raw.instructions=instructions;
++    raw.constants=(const float (*)[4])constants;raw.inputs=(const float (*)[16][4])inputs;raw.count=count;
++    raw.scale[0]=s_gpu.aa_sx;raw.scale[1]=s_gpu.aa_sy;raw.scale[2]=constants[59][2];
++    {const char *near_option=getenv("RECOMP_CLIP_NEAR_Z");raw.scale[3]=!(near_option&&near_option[0]=='0');}
++    raw.legacy[0]=raw.legacy[1]=1;
++    if(tex_size_from_format(s_gpu.texs[0].color)){raw.legacy[0]=(float)s_gpu.texs[0].width;raw.legacy[1]=(float)s_gpu.texs[0].height;}
++    current_surface(&surf);
++    current_render_state(&rs);
++    if (no_rc < 0) no_rc = getenv("RECOMP_NO_COMBINERS") != NULL;
++    memset(&batch, 0, sizeof batch);
++    memset(textures, 0, sizeof textures);
++    batch.vertices = NULL;
++    batch.count = 0;
++    batch.state = &rs;
++    batch.combiner = s_gpu.rc_seen && !no_rc ? &s_gpu.rc : NULL;
++    batch.textures = textures;
++    batch.clip_plane_mode = s_gpu.clip_plane_mode;
++    batch.fog_color = s_gpu.fog_color;
++    for (unsigned st=0;st<4;++st) {
++        const Texture *t=&s_gpu.texs[st];
++        Nv2aTexture *out=&textures[st];
++        out->offset=t->offset;out->width=t->width;out->height=t->height;
++        out->pitch=t->pitch;out->color=t->color;
++        out->addr_u=t->addr_u;out->addr_v=t->addr_v;
++        out->levels=t->pitch?1:t->levels;out->filter=t->filter;
++        out->palette=t->palette;out->border=t->border;
++        out->border_color=t->border_color;out->cube=t->cube;out->valid=t->valid;
++    }
++    if (textures[0].valid) batch.texture=&textures[0];
++    nv2a_pb_exec_submit();
++    if(!s_program_draw(&surf,&batch,&raw))return 0;
++    s_gpu.batches_program++;s_gpu.verts_program+=n;s_gpu.tris_drawn+=count/3;note_drawn();
++    return 1;
++}
++
+ static void raster_batch_program(void)
+ {
++    if(batch_uses_program() && try_program_backend())return;
+     uint32_t i, n = s_gpu.idx_count;
+ 
+     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))

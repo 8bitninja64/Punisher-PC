@@ -1,0 +1,97 @@
+--- a/src/kernel/nv2a_combiner.h
++++ b/src/kernel/nv2a_combiner.h
+@@ -28,6 +28,7 @@
+     uint32_t control;                       /* SET_COMBINER_CONTROL */
+     uint32_t stage_program;                 /* SET_SHADER_STAGE_PROGRAM */
+     uint32_t other_stage_input;             /* SET_SHADER_OTHER_STAGE_INPUT */
++    float bump_matrix[4][4];                /* stages; 00, 01, 10, 11 */
+ } Nv2aCombiner;
+ 
+ /* One pixel. Colours are r,g,b,a in [0,1]; `fog` is (fog colour, factor).
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -2609,7 +2609,7 @@
+ /* What texture stage `st` contributes, by its SHADER_STAGE_PROGRAM mode
+  * (xemu psh.c). Returns 0 when a clip-plane stage kills the pixel. */
+ static int rc_stage_fetch(int st, const float c[4], const float *cx,
+-                          const float *cy, float out[4])
++                          const float *cy, const float previous[4], float out[4])
+ {
+     const Texture *t = &s_gpu.texs[st];
+     uint32_t mode = (s_gpu.rc.stage_program >> (st * 5)) & 0x1F, j;
+@@ -2651,6 +2651,18 @@
+                  (tc / ma + 1.0f) * 0.5f, NULL, out);
+         return 1;
+     }
++    case 6: {                                     /* BUMPENVMAP, unsigned texture input */
++        const float *m = s_gpu.rc.bump_matrix[st];
++        float du, dv;
++        if (!previous || st == 0 || t->cube) return 0;
++        du = previous[2] * 255.0f;
++        dv = previous[1] * 255.0f;
++        du = (du >= 128.0f ? du - 256.0f : du) / 127.0f;
++        dv = (dv >= 128.0f ? dv - 256.0f : dv) / 127.0f;
++        rc_texel(t, 0, c[0] + m[0]*du + m[2]*dv,
++                 c[1] + m[1]*du + m[3]*dv, NULL, out);
++        return 1;
++    }
+     case 4:                                       /* PASSTHRU */
+         for (j = 0; j < 4; j++)
+             out[j] = c[j] < 0.0f ? 0.0f : (c[j] > 1.0f ? 1.0f : c[j]);
+@@ -2664,8 +2676,7 @@
+         }
+         return 1;
+     default:
+-        /* ponytail: bump-env and dot-product modes read zero; they are water
+-         * and bump effects -- add them when a title's look depends on one. */
++        /* Remaining unimplemented texture operations keep the scalar fallback. */
+         out[0] = out[1] = out[2] = out[3] = 0.0f;
+         return 1;
+     }
+@@ -2817,6 +2828,7 @@
+                     if (T->use_rc) {
+                         float d1[4], fog[4], t[4][4], out[4], tc[4];
+                         int st, j, keep = 1;
++                        const float *previous;
+                         for (k = 0; k < 4; k++)
+                             d1[k] = l0 * va->d1[k] + l1 * vb->d1[k] + l2 * vc->d1[k];
+                         fog[0] = T->fogc[0]; fog[1] = T->fogc[1]; fog[2] = T->fogc[2];
+@@ -2830,15 +2842,22 @@
+                             for (j = 0; j < 4; j++)
+                                 tc[j] = (l0 * T->stc[0][st][j] + l1 * T->stc[1][st][j]
+                                        + l2 * T->stc[2][st][j]) / pw;
++                            previous = NULL;
++                            if (((s_gpu.rc.stage_program >> (st * 5)) & 31) == 6) {
++                                unsigned input = st < 2 ? 0 :
++                                    (s_gpu.rc.other_stage_input >> (16 + 4*(st-2))) & 15;
++                                if (!st || input >= (unsigned)st) { keep = 0; break; }
++                                previous = t[input];
++                            }
+                             if (aniso) {
+                                 /* The same coordinate one pixel right and one
+                                  * down: the difference is the gradient. */
+                                 float tcx[4], tcy[4];
+                                 xf_tc_step(T, st, l0, l1, l2, 0, tcx);
+                                 xf_tc_step(T, st, l0, l1, l2, 1, tcy);
+-                                keep = rc_stage_fetch(st, tc, tcx, tcy, t[st]);
++                                keep = rc_stage_fetch(st, tc, tcx, tcy, previous, t[st]);
+                             } else {
+-                                keep = rc_stage_fetch(st, tc, NULL, NULL, t[st]);
++                                keep = rc_stage_fetch(st, tc, NULL, NULL, previous, t[st]);
+                             }
+                         }
+                         if (!keep)
+@@ -4469,6 +4488,13 @@
+     case 0x1B14:                                  /* SET_TEXTURE_FILTER */
+         t->filter = param;
+         break;
++    case 0x1B28: case 0x1B2C: case 0x1B30: case 0x1B34: {
++        /* NV097 sends 00, 01, 11, 10. Stage zero has no bump matrix. */
++        static const unsigned component[4] = {0, 1, 3, 2};
++        if (stage) memcpy(&s_gpu.rc.bump_matrix[stage][component[(reg-0x1B28)/4]],
++                          &param, sizeof(param));
++        break;
++    }
+     case 0x1B24:                                  /* SET_TEXTURE_BORDER_COLOR */
+         t->border = param;
+         break;

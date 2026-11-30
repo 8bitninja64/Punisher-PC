@@ -1,0 +1,179 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -1476,7 +1476,10 @@
+     }
+ }
+ 
+-static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
++typedef struct { uint64_t pixels; uint32_t max; } PixelCount;
++
++static void put_pixel_counted(uint8_t *mem, uint32_t bpp, int x, int y,
++                              uint32_t argb, PixelCount *count)
+ {
+     uint8_t *row;
+     size_t xi;
+@@ -1491,9 +1494,14 @@
+     if (s_swz_on && ((uint32_t)x >> ((s_gpu.format >> 16) & 0xF)
+                      || (uint32_t)y >> ((s_gpu.format >> 24) & 0xF)))
+         return;
+-    s_gpu.pixels++;
+-    if ((argb & 0x00FFFFFFu) > (s_gpu.pixel_max & 0x00FFFFFFu))
+-        s_gpu.pixel_max = argb;
++    if (count) {
++        count->pixels++;
++        if ((argb & 0x00FFFFFFu) > (count->max & 0x00FFFFFFu)) count->max = argb;
++    } else {
++        s_gpu.pixels++;
++        if ((argb & 0x00FFFFFFu) > (s_gpu.pixel_max & 0x00FFFFFFu))
++            s_gpu.pixel_max = argb;
++    }
+     xi = surface_index(x, y, &row);
+ 
+     /* Blending, with the GL factor set and equations the NV2A takes.
+@@ -1557,6 +1565,11 @@
+                                         | ((argb >> 5) & 0x07E0)
+                                         | ((argb >> 3) & 0x001F));
+     }
++}
++
++static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
++{
++    put_pixel_counted(mem, bpp, x, y, argb, NULL);
+ }
+ 
+ /* Texture filtering for the CPU rasteriser. Both switches are per-title
+@@ -2614,7 +2627,24 @@
+     int minx, maxx, miny, maxy, use_rc, textured;
+ } XfTri;
+ 
+-typedef struct { uint64_t depth_fail, pixels; uint32_t zpass; } XfCount;
++typedef struct { uint64_t depth_fail, pixels; uint32_t zpass; PixelCount written; } XfCount;
++
++static void xf_count_merge(XfCount *dst, const XfCount *src)
++{
++    dst->depth_fail += src->depth_fail;
++    dst->pixels += src->pixels;
++    dst->zpass += src->zpass;
++    dst->written.pixels += src->written.pixels;
++    if ((src->written.max & 0x00FFFFFFu) > (dst->written.max & 0x00FFFFFFu))
++        dst->written.max = src->written.max;
++}
++
++static void xf_count_publish(const XfCount *cnt)
++{
++    s_gpu.pixels += cnt->written.pixels;
++    if ((cnt->written.max & 0x00FFFFFFu) > (s_gpu.pixel_max & 0x00FFFFFFu))
++        s_gpu.pixel_max = cnt->written.max;
++}
+ 
+ /* Perspective-correct 1/w at the barycentrics (l0, l1, l2) moved one pixel
+  * right (axis 0) or down (axis 1), and the matching barycentrics. */
+@@ -2761,7 +2791,7 @@
+                     continue;              /* colour writes off: depth only */
+                 cnt->pixels++;
+             }
+-            put_pixel(T->mem, T->bpp, x, y, argb);
++            put_pixel_counted(T->mem, T->bpp, x, y, argb, &cnt->written);
+         }
+     }
+ }
+@@ -2776,8 +2806,8 @@
+  * executor thread, where waking workers would cost more than it saves.
+  * RECOMP_RASTER_THREADS=<n> sets the count (1 = off); the default leaves a
+  * few cores for the title and the host.
+- * ponytail: s_gpu.pixels/pixel_max in put_pixel are unsynchronised stats and
+- * may undercount; nothing depends on them. */
++ * Pixel statistics accumulate on each worker stack and merge after the join;
++ * no shared cache line is written for each pixel. */
+ #define NV_RASTER_MAX_THREADS 16
+ #define NV_RASTER_MT_MIN_PIXELS 8192
+ 
+@@ -2815,8 +2845,9 @@
+     int k = (int)(intptr_t)arg;
+     for (;;) {
+         WaitForSingleObject(s_pool.start[k], INFINITE);
+-        memset(&s_pool.cnt[k], 0, sizeof s_pool.cnt[k]);
+-        xf_rows_owned(s_pool.tris, s_pool.ntris, k, s_pool.n, &s_pool.cnt[k]);
++        XfCount local = {0};
++        xf_rows_owned(s_pool.tris, s_pool.ntris, k, s_pool.n, &local);
++        s_pool.cnt[k] = local;
+         if (InterlockedDecrement(&s_pool.pending) == 0)
+             SetEvent(s_pool.done);
+     }
+@@ -2854,6 +2885,7 @@
+     int n = raster_pool_size(), k;
+ 
+     if (n <= 1 || px < NV_RASTER_MT_MIN_PIXELS) {
++        s_raster_last_workers = 1;
+         for (k = 0; k < ntris; k++)
+             xf_rows(&T[k], T[k].miny, 1, total);
+         return;
+@@ -2867,17 +2899,13 @@
+         XfCount mine = {0, 0, 0};
+         xf_rows_owned(T, ntris, n - 1, n, &mine);
+         WaitForSingleObject(s_pool.done, INFINITE);
+-        total->depth_fail += mine.depth_fail;
+-        total->pixels += mine.pixels;
+-        total->zpass += mine.zpass;
++        xf_count_merge(total, &mine);
+     }
+     {
+         int ran = 1;                          /* the caller always draws */
+         for (k = 0; k < n - 1; k++) {
+             if (s_pool.cnt[k].pixels) ran++;
+-            total->depth_fail += s_pool.cnt[k].depth_fail;
+-            total->pixels += s_pool.cnt[k].pixels;
+-            total->zpass += s_pool.cnt[k].zpass;
++            xf_count_merge(total, &s_pool.cnt[k]);
+         }
+         s_raster_last_workers = ran;
+     }
+@@ -2910,8 +2938,9 @@
+         seen = s_pool.generation;
+         pthread_mutex_unlock(&s_pool.lock);
+ 
+-        memset(&s_pool.cnt[k], 0, sizeof s_pool.cnt[k]);
+-        xf_rows_owned(s_pool.tris, s_pool.ntris, k, s_pool.n, &s_pool.cnt[k]);
++        XfCount local = {0};
++        xf_rows_owned(s_pool.tris, s_pool.ntris, k, s_pool.n, &local);
++        s_pool.cnt[k] = local;
+ 
+         pthread_mutex_lock(&s_pool.lock);
+         if (--s_pool.pending == 0)
+@@ -2983,18 +3012,14 @@
+         while (s_pool.pending != 0)
+             pthread_cond_wait(&s_pool.done, &s_pool.lock);
+         pthread_mutex_unlock(&s_pool.lock);
+-        total->depth_fail += mine.depth_fail;
+-        total->pixels += mine.pixels;
+-        total->zpass += mine.zpass;
++        xf_count_merge(total, &mine);
+     }
+ 
+     {
+         int ran = 1;                          /* the caller always draws */
+         for (k = 0; k < n - 1; k++) {
+             if (s_pool.cnt[k].pixels) ran++;
+-            total->depth_fail += s_pool.cnt[k].depth_fail;
+-            total->pixels += s_pool.cnt[k].pixels;
+-            total->zpass += s_pool.cnt[k].zpass;
++            xf_count_merge(total, &s_pool.cnt[k]);
+         }
+         s_raster_last_workers = ran;
+     }
+@@ -3031,6 +3056,7 @@
+     for (i = 0; i < s_xfq_n; i++)
+         s_xfq_tris[i] = s_xfq[i].t;
+     xf_rows_parallel(s_xfq_tris, s_xfq_n, s_xfq_px, &cnt);
++    xf_count_publish(&cnt);
+     s_gpu.xf_depth_fail += cnt.depth_fail;
+     s_gpu.xf_pixels += cnt.pixels;
+     s_gpu.zpass_count += cnt.zpass;
+@@ -3045,6 +3071,7 @@
+     if (!s_xfq && !(s_xfq = (XfQueued *)malloc(XF_QUEUE_MAX * sizeof *s_xfq))) {
+         XfCount cnt = {0, 0, 0};
+         xf_rows_parallel(T, 1, 0, &cnt);
++        xf_count_publish(&cnt);
+         return;
+     }
+     if (s_xfq_n == XF_QUEUE_MAX)

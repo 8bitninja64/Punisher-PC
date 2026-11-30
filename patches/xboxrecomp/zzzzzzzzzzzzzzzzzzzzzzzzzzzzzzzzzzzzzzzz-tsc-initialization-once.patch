@@ -1,0 +1,47 @@
+--- a/src/kernel/kernel_hal.c
++++ b/src/kernel/kernel_hal.c
+@@ -1774,29 +1774,25 @@
+  * ========================================================================= */
+ #define XBOX_TSC_HZ 733333333ull
+ 
++static LARGE_INTEGER s_tsc_frequency, s_tsc_origin;
++static INIT_ONCE s_tsc_once = INIT_ONCE_STATIC_INIT;
++static BOOL CALLBACK initialize_tsc(PINIT_ONCE once, PVOID parameter, PVOID *context)
++{
++    (void)once; (void)parameter; (void)context;
++    QueryPerformanceFrequency(&s_tsc_frequency);
++    QueryPerformanceCounter(&s_tsc_origin);
++    if (!s_tsc_frequency.QuadPart) s_tsc_frequency.QuadPart = 1;
++    return TRUE;
++}
+ uint64_t xbox_ReadTimeStampCounter(void)
+ {
+-    static LARGE_INTEGER freq;
+-    static LARGE_INTEGER origin;
+     LARGE_INTEGER now;
+-
+-    if (freq.QuadPart == 0) {
+-        QueryPerformanceFrequency(&freq);
+-        QueryPerformanceCounter(&origin);
+-        if (freq.QuadPart == 0)
+-            freq.QuadPart = 1;
+-    }
++    InitOnceExecuteOnce(&s_tsc_once, initialize_tsc, NULL, NULL);
+     QueryPerformanceCounter(&now);
+-
+-    {
+-        uint64_t ticks = (uint64_t)(now.QuadPart - origin.QuadPart);
+-        /* Split the scaling so a long run cannot overflow: whole seconds
+-         * first, then the remainder. */
+-        uint64_t secs = ticks / (uint64_t)freq.QuadPart;
+-        uint64_t rem  = ticks % (uint64_t)freq.QuadPart;
+-        return secs * XBOX_TSC_HZ
+-             + (rem * XBOX_TSC_HZ) / (uint64_t)freq.QuadPart;
+-    }
++    uint64_t ticks = (uint64_t)(now.QuadPart - s_tsc_origin.QuadPart);
++    uint64_t secs = ticks / (uint64_t)s_tsc_frequency.QuadPart;
++    uint64_t rem = ticks % (uint64_t)s_tsc_frequency.QuadPart;
++    return secs * XBOX_TSC_HZ + (rem * XBOX_TSC_HZ) / (uint64_t)s_tsc_frequency.QuadPart;
+ }
+ 
+ /* =========================================================================

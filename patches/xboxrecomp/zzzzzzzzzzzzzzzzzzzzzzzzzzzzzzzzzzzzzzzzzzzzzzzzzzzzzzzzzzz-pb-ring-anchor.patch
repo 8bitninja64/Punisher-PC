@@ -1,0 +1,164 @@
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -279,6 +279,88 @@
+ #define NV2A_USER_DMA_GET 0x800044u
+ static uint32_t s_pub = 0xFFFFFFFFu;
+ 
++/* RECOMP_PB_RING_DEVICE=<VA of the title's XDK D3D device pointer>. XDK D3D
++ * (GetGpuGet) turns DMA_GET into a ring position: a GET inside its ring
++ * (device +0x24..+0x28) is used as is; a GET outside it -- the GPU is in a
++ * jumped-to static pushbuffer -- is mapped through the fence records, and with
++ * no record D3D takes the GPU to be at PUT, i.e. done with the whole ring. On
++ * hardware a static run lasts microseconds; this walk can sit in one for
++ * milliseconds (yields, submits), and a title with few fences (the Punisher
++ * with its vsync switch off) then reuses ring space and re-patches static
++ * buffers the walk has not read (playtest_freeze_01). So while the walk is
++ * outside the ring after leaving it, GET reports the ring word it left from:
++ * the GPU has not got past it, which is true, and nothing at or after it is
++ * patched behind the walk. RECOMP_PB_RING_ANCHOR=0 keeps the bounds (for the
++ * stall diagnostic) without the anchor. RECOMP_PB_STATIC_STALL_MS=<n> sleeps
++ * n ms at each departure from the ring: a stress diagnostic that widens the
++ * window, never for play; RECOMP_PB_STATIC_STALL_EVERY=<k> does it at every
++ * k-th departure only. */
++static uint32_t s_ring_device, s_ring_lo, s_ring_hi, s_anchor = 0xFFFFFFFFu;
++static int s_ring_mode = -1, s_anchor_enabled;
++static unsigned s_static_stall_ms, s_static_stall_every = 1;
++static unsigned long long s_anchor_departures;
++static void ring_bounds(const uint8_t *mem)
++{
++    if (s_ring_mode < 0) {
++        const char *v = getenv("RECOMP_PB_RING_DEVICE"), *a, *st;
++        s_ring_device = v ? (uint32_t)strtoul(v, NULL, 0) : 0;
++        s_ring_mode = s_ring_device != 0;
++        a = getenv("RECOMP_PB_RING_ANCHOR");
++        s_anchor_enabled = s_ring_mode && !(a && a[0] == '0');
++        st = getenv("RECOMP_PB_STATIC_STALL_MS");
++        s_static_stall_ms = st ? (unsigned)strtoul(st, NULL, 0) : 0;
++        st = getenv("RECOMP_PB_STATIC_STALL_EVERY");
++        if (st && strtoul(st, NULL, 0))
++            s_static_stall_every = (unsigned)strtoul(st, NULL, 0);
++        if (s_ring_mode)
++            fprintf(stderr, "[PB RING] device=0x%08X anchor=%d stall_ms=%u\n",
++                    s_ring_device, s_anchor_enabled, s_static_stall_ms);
++    }
++    if (s_ring_mode) {
++        uint32_t dev = *(const uint32_t *)(mem + s_ring_device);
++        if (dev) {
++            s_ring_lo = *(const uint32_t *)(mem + dev + 0x24u);
++            s_ring_hi = *(const uint32_t *)(mem + dev + 0x28u);
++            static uint32_t shown_lo, shown_hi;
++            if (s_ring_lo != shown_lo || s_ring_hi != shown_hi) {
++                shown_lo = s_ring_lo, shown_hi = s_ring_hi;
++                fprintf(stderr, "[PB RING] ring 0x%08X..0x%08X\n", s_ring_lo, s_ring_hi);
++            }
++        }
++    }
++}
++static int in_ring(uint32_t phys)
++{
++    uint32_t va = phys | 0x80000000u;
++    return va >= s_ring_lo && va < s_ring_hi;
++}
++/* The GET to publish: the walk's position, or the anchor while outside. */
++static uint32_t pub_get(uint32_t get)
++{
++    if (s_anchor != 0xFFFFFFFFu) {
++        if (!in_ring(get))
++            return s_anchor;
++        s_anchor = 0xFFFFFFFFu;
++    }
++    return get;
++}
++static void leave_ring(uint32_t at, uint32_t target)
++{
++    if (!s_ring_mode || s_ring_lo >= s_ring_hi || !in_ring(at) || in_ring(target))
++        return;
++    if (++s_anchor_departures % 100000u == 0)
++        fprintf(stderr, "[PB RING] departures=%llu anchor=%d\n", s_anchor_departures, s_anchor_enabled);
++    if (s_anchor_enabled && s_anchor == 0xFFFFFFFFu)
++        s_anchor = at;
++    if (s_static_stall_ms) {
++        static unsigned n;
++        if (++n % s_static_stall_every == 0)
++            Sleep(s_static_stall_ms);
++    }
++}
++unsigned long long nv2a_pb_anchor_departures(void) { return s_anchor_departures; }
++
++
+ /* The title moved GET itself: XDK D3D resets the ring by writing DMA_PUT and
+  * DMA_GET together (CDevice::KickOff's restart path). Walking on from the old
+  * position would read whatever lies between as commands. */
+@@ -290,6 +372,7 @@
+     s_get = get_phys & PB_PHYS_MASK;
+     s_in_call = 0;
+     s_pend_left = 0;
++    s_anchor = 0xFFFFFFFFu;
+     s_pub = s_get;
+ }
+ 
+@@ -362,6 +445,7 @@
+     }
+     if (s_exec_enabled)
+         get_reg = xbox_Nv2aRegPtr(NV2A_USER_DMA_GET);
++    ring_bounds(mem);
+ 
+     static int service_mode=-1;
+     if(service_mode<0){const char *v=getenv("PUNISHER_PFB_SERVICE");service_mode=v&&!strcmp(v,"1");}
+@@ -380,14 +464,16 @@
+                 s_get = g & PB_PHYS_MASK;
+                 s_in_call = 0;
+                 s_pend_left = 0;
++                s_anchor = 0xFFFFFFFFu;
+                 s_pub = s_get;
+                 continue;
+             }
++            uint32_t pub = pub_get(s_get);
+             if(service_mode) {
+-                uint32_t seen=(uint32_t)InterlockedCompareExchange((volatile LONG *)get_reg,(LONG)s_get,(LONG)s_pub);
++                uint32_t seen=(uint32_t)InterlockedCompareExchange((volatile LONG *)get_reg,(LONG)pub,(LONG)s_pub);
+                 if(seen!=s_pub){nv2a_pb_resync(seen);continue;}
+-            } else *get_reg = s_get;
+-            s_pub = s_get;
++            } else *get_reg = pub;
++            s_pub = pub;
+         }
+         at = s_get;
+ 
+@@ -440,6 +526,7 @@
+             target = w & 0x1FFFFFFCu;
+             if (pb_bad_target(w, at, target, put)) { s_get = put, s_pend_left = 0; break; }
+             pb_flow(at, w, target);
++            leave_ring(at, target);
+             s_get = target;
+             jumps++;
+             continue;
+@@ -448,6 +535,7 @@
+             target = w & 0xFFFFFFFCu;
+             if (pb_bad_target(w, at, target, put)) { s_get = put, s_pend_left = 0; break; }
+             pb_flow(at, w, target);
++            leave_ring(at, target);
+             s_get = target;
+             jumps++;
+             continue;
+@@ -467,6 +555,7 @@
+             s_in_call = 1;
+             s_tot_calls++;
+             pb_flow(at, w, target);
++            leave_ring(at, target);
+             s_get = target;
+             continue;
+         }
+@@ -508,9 +597,9 @@
+     }
+     if (get_reg) {
+         if(service_mode) {
+-            uint32_t seen=(uint32_t)InterlockedCompareExchange((volatile LONG *)get_reg,(LONG)s_get,(LONG)s_pub);
+-            if(seen!=s_pub)nv2a_pb_resync(seen);else s_pub=s_get;
+-        } else {*get_reg=s_get;s_pub=s_get;}
++            uint32_t seen=(uint32_t)InterlockedCompareExchange((volatile LONG *)get_reg,(LONG)pub_get(s_get),(LONG)s_pub);
++            if(seen!=s_pub)nv2a_pb_resync(seen);else s_pub=pub_get(s_get);
++        } else {s_pub=pub_get(s_get);*get_reg=s_pub;}
+     }
+     s_tot_words += words;
+     s_tot_unknown += unknown;

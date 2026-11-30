@@ -1,0 +1,252 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -4247,8 +4247,106 @@
+     }
+ }
+ 
++/* RECOMP_PB_SPLIT_STATS=1 (diagnostic): per region (D3D ring / static
++ * pushbuffer), host time in draw_primitive and how much of it repeats an
++ * earlier draw exactly: same layout and index list (content key) and the same
++ * vertex bytes over the index range. That is the ceiling of a vertex/upload
++ * cache keyed on content. Inline-array draws are counted apart. */
++/* Defined by nv2a_pb_scan.c; programs without the walk get -1. */
++#if defined(_MSC_VER)
++int nv2a_pb_split_region_absent(void) { return -1; }
++#pragma comment(linker, "/alternatename:nv2a_pb_split_region=nv2a_pb_split_region_absent")
++extern int nv2a_pb_split_region(void);
++#else
++__attribute__((weak)) int nv2a_pb_split_region(void) { return -1; }
++#endif
++static void draw_primitive_body(void);
++#define SPLIT_KEYS 65536u
++static struct { uint64_t key, bytes; } s_sk[SPLIT_KEYS];
++static unsigned long long s_sd_ticks[2][4], s_sd_draws[2][4], s_sd_verts[2], s_sd_last, s_sd_freq;
++static unsigned long long s_sd_merge_draws[2], s_sd_merge_ticks[2], s_sd_prev_layout;
++static int s_sd_touched = 1;
++static const char *const s_sd_kind[4] = {"new", "layout_repeat", "identical", "inline"};
++static uint64_t split_mix(uint64_t h, uint64_t v) { h ^= v; h *= 0x100000001B3ull; h ^= h >> 29; return h; }
++static uint64_t split_bytes(const uint8_t *p, uint64_t n, uint64_t h)
++{
++    uint64_t i = 0, w;
++    for (; i + 8 <= n; i += 8) { memcpy(&w, p + i, 8); h = split_mix(h, w); }
++    for (; i < n; ++i) h = split_mix(h, p[i]);
++    return h;
++}
+ static void draw_primitive(void)
+ {
++    int region = nv2a_pb_split_region(), kind = 0;
++    LARGE_INTEGER t0, t1;
++    if (region < 0 || !s_gpu.prim || !s_gpu.idx_count) { draw_primitive_body(); return; }
++    region = region == 1;
++    if (!s_sd_freq) { QueryPerformanceFrequency(&t0); s_sd_freq = (unsigned long long)t0.QuadPart; }
++    if (s_gpu.inline_active) kind = 3;
++    else {
++        const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
++        uint64_t key = 0xCBF29CE484222325ull, bytes = 0x84222325CBF29CE4ull;
++        uint32_t lo = 0xFFFFFFFFu, hi = 0, i, a;
++        key = split_mix(key, s_gpu.prim);
++        key = split_mix(key, s_gpu.xf_mode);
++        for (i = 0; i < s_gpu.idx_count; ++i) {
++            uint32_t x = s_gpu.idx[i];
++            if (x < lo) lo = x;
++            if (x > hi) hi = x;
++        }
++        {
++            uint64_t layout = key;
++            int a2;
++            for (a2 = 0; a2 < NV_VERTEX_ATTRS; ++a2)
++                layout = split_mix(split_mix(layout, ((uint64_t)s_gpu.attr[a2].offset << 32) | (s_gpu.attr[a2].type << 16) | (s_gpu.attr[a2].size << 8)), s_gpu.attr[a2].stride);
++            if (!s_sd_touched && layout == s_sd_prev_layout) kind |= 16;
++            s_sd_prev_layout = layout;
++        }
++        key = split_bytes((const uint8_t *)s_gpu.idx, (uint64_t)s_gpu.idx_count * 4u, key);
++        for (a = 0; a < NV_VERTEX_ATTRS; ++a) {
++            const VertexAttr *va = &s_gpu.attr[a];
++            key = split_mix(key, ((uint64_t)va->offset << 32) | (va->type << 16) | (va->size << 8));
++            key = split_mix(key, va->stride);
++            if (va->size && va->offset) {
++                uint64_t at = (uint64_t)va->offset + (uint64_t)lo * va->stride;
++                uint64_t n = (uint64_t)(hi - lo) * va->stride + (va->stride ? va->stride : 16u);
++                if (n < 0x1000000u && guest_span_ok(at, (uint32_t)n)) bytes = split_bytes(mem + at, n, bytes);
++                else bytes = split_mix(bytes, 0xBADull + a);
++            }
++        }
++        {
++            uint32_t slot = (uint32_t)(key ^ (key >> 32)) & (SPLIT_KEYS - 1u);
++            if (s_sk[slot].key == key) kind |= s_sk[slot].bytes == bytes ? 2 : 1;
++            s_sk[slot].key = key;
++            s_sk[slot].bytes = bytes;
++        }
++    }
++    QueryPerformanceCounter(&t0);
++    draw_primitive_body();
++    QueryPerformanceCounter(&t1);
++    if (kind & 16) { s_sd_merge_draws[region]++; s_sd_merge_ticks[region] += (unsigned long long)(t1.QuadPart - t0.QuadPart); }
++    s_sd_touched = 0;
++    kind &= 3;
++    if (s_gpu.inline_active) kind = 3;
++    s_sd_ticks[region][kind] += (unsigned long long)(t1.QuadPart - t0.QuadPart);
++    s_sd_draws[region][kind]++;
++    s_sd_verts[region] += s_gpu.idx_count;
++    if (!s_sd_last) s_sd_last = (unsigned long long)t1.QuadPart;
++    if ((unsigned long long)t1.QuadPart - s_sd_last > 5ull * s_sd_freq) {
++        int r, k;
++        s_sd_last = (unsigned long long)t1.QuadPart;
++        for (r = 0; r < 2; ++r) {
++            fprintf(stderr, "[PB SPLIT DRAW] %s verts=%llu", r ? "static" : "ring", s_sd_verts[r]);
++            for (k = 0; k < 4; ++k)
++                fprintf(stderr, " %s=%llu/%.0fms", s_sd_kind[k], s_sd_draws[r][k],
++                        (double)s_sd_ticks[r][k] * 1000.0 / (double)s_sd_freq);
++            fprintf(stderr, " mergeable=%llu/%.0fms\n", s_sd_merge_draws[r], (double)s_sd_merge_ticks[r] * 1000.0 / (double)s_sd_freq);
++        }
++    }
++}
++
++static void draw_primitive_body(void)
++{
+     float v[4];
+     uint32_t i;
+ 
+@@ -4850,6 +4948,10 @@
+ {
+     if(fixed_state_cache_enabled && method<0x1700)fixed_state_dirty=1;
+     if (subch != 0 || !raster_geometry_method(method)) nv2a_pb_exec_flush();
++    /* Draw-merge statistics: only index pushes, BEGIN_END and array offsets/formats
++     * (compared through the layout) leave the previous draw's state intact. */
++    if (subch != 0 || !(method == 0x17FC || method == 0x1800 || method == 0x1808 || method == 0x1810 ||
++        (method >= 0x1720 && method < 0x17A0))) s_sd_touched = 1;
+     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
+      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
+      * held 0xFF000000 at times, which put the write outside guest memory). */
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -346,6 +346,8 @@
+ }
+ static uint32_t s_dep = 0xFFFFFFFFu;   /* see ring_return */
+ static unsigned long long s_ret_same, s_ret_moved;
++static int s_split;   /* RECOMP_PB_SPLIT_STATS, defined with pb_consume */
++static void split_block(uint32_t target);
+ static void leave_ring(uint32_t at, uint32_t target)
+ {
+     if (!s_ring_mode || s_ring_lo >= s_ring_hi || !in_ring(at) || in_ring(target))
+@@ -354,6 +356,8 @@
+         fprintf(stderr, "[PB RING] departures=%llu anchor=%d returns same=%llu moved=%llu\n", s_anchor_departures, s_anchor_enabled, s_ret_same, s_ret_moved);
+     if (s_anchor_enabled && s_anchor == 0xFFFFFFFFu)
+         s_anchor = at;
++    if (s_split > 0)
++        split_block(target);
+     if (s_dep == 0xFFFFFFFFu && !s_in_call)
+         s_dep = at;
+     if (s_static_stall_ms) {
+@@ -464,9 +468,102 @@
+     s_pub = s_get;
+ }
+ 
++/* RECOMP_PB_SPLIT_STATS=1 (diagnostic, needs RECOMP_PB_RING_DEVICE): host
++ * time, words and draws (BEGIN_END != 0) the walk spends consuming method
++ * parameters while in the D3D ring, in a jumped-to static pushbuffer, or in a
++ * CALLed subroutine; plus departures to static blocks and distinct block
++ * addresses. Reported every 5 s, cumulative. Answers how much executor work
++ * an API-level (D3D call) replacement could reach: static blocks are
++ * pre-recorded commands with no API call behind them. */
++static int s_split = -1;
++static unsigned long long s_split_ticks[3], s_split_words[3], s_split_draws[3], s_split_calls[3];
++static unsigned long long s_split_last, s_split_freq, s_split_deps;
++static uint32_t s_split_blocks[8192];
++static unsigned long long s_split_mt[3][2048], s_split_mw[3][2048];   /* ticks, words per method>>2 */
++static unsigned s_split_reports;
++static unsigned s_split_unique;
++static int split_region(void)
++{
++    if (!s_ring_mode || s_ring_lo >= s_ring_hi || in_ring(s_get)) return 0;
++    return s_in_call ? 2 : 1;
++}
++static void split_block(uint32_t target)
++{
++    uint32_t h = (target * 2654435761u) >> 19, i;
++    s_split_deps++;
++    for (i = 0; i < 8192; ++i) {
++        uint32_t *e = &s_split_blocks[(h + i) & 8191];
++        if (*e == target + 1u) return;
++        if (!*e) { if (s_split_unique < 6000) { *e = target + 1u; s_split_unique++; } return; }
++    }
++}
++static void split_report(unsigned long long now)
++{
++    static const char *const name[3] = {"ring", "static", "call"};
++    double total = 0;
++    int r;
++    for (r = 0; r < 3; ++r) total += (double)s_split_ticks[r];
++    if (total <= 0) return;
++    for (r = 0; r < 3; ++r)
++        fprintf(stderr, "[PB SPLIT] %s ms=%.0f (%.1f%%) words=%llu draws=%llu consumes=%llu\n", name[r],
++                (double)s_split_ticks[r] * 1000.0 / (double)s_split_freq, 100.0 * (double)s_split_ticks[r] / total,
++                s_split_words[r], s_split_draws[r], s_split_calls[r]);
++    fprintf(stderr, "[PB SPLIT] departures=%llu distinct_blocks=%u\n", s_split_deps, s_split_unique);
++    if (++s_split_reports % 6 == 0)
++        for (r = 0; r < 2; ++r) {
++            int k, best[12], n = 0, i;
++            for (k = 0; k < 12; ++k) {
++                int top = -1;
++                for (i = 0; i < 2048; ++i) {
++                    int used = 0, j;
++                    for (j = 0; j < n; ++j) used |= best[j] == i;
++                    if (!used && s_split_mt[r][i] && (top < 0 || s_split_mt[r][i] > s_split_mt[r][top])) top = i;
++                }
++                if (top < 0) break;
++                best[n++] = top;
++                fprintf(stderr, "[PB SPLIT] top %s method=0x%04X ms=%.0f (%.1f%%) words=%llu\n", name[r], top * 4,
++                        (double)s_split_mt[r][top] * 1000.0 / (double)s_split_freq, 100.0 * (double)s_split_mt[r][top] / total,
++                        s_split_mw[r][top]);
++            }
++        }
++    s_split_last = now;
++}
++
++/* For the executor's draw statistics: -1 when RECOMP_PB_SPLIT_STATS is off. */
++int nv2a_pb_split_region(void) { return s_split > 0 ? split_region() : -1; }
++
++static void pb_consume_inner(const uint8_t *mem, uint32_t put, uint32_t *words);
++static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
++{
++    LARGE_INTEGER t0, t1;
++    uint32_t before = *words;
++    int r;
++    if (s_split < 0) {
++        const char *v = getenv("RECOMP_PB_SPLIT_STATS");
++        s_split = v && v[0] == '1';
++        QueryPerformanceFrequency(&t0);
++        s_split_freq = (unsigned long long)t0.QuadPart;
++    }
++    if (!s_split) { pb_consume_inner(mem, put, words); return; }
++    r = split_region();
++    {
++    uint32_t mi = ((s_pend_noninc ? s_pend_method : s_pend_method + s_pend_i * 4) >> 2) & 2047;
++    QueryPerformanceCounter(&t0);
++    pb_consume_inner(mem, put, words);
++    QueryPerformanceCounter(&t1);
++    s_split_ticks[r] += (unsigned long long)(t1.QuadPart - t0.QuadPart);
++    s_split_words[r] += *words - before;
++    s_split_calls[r]++;
++    s_split_mt[r][mi] += (unsigned long long)(t1.QuadPart - t0.QuadPart);
++    s_split_mw[r][mi] += *words - before;
++    }
++    if (!s_split_last) s_split_last = (unsigned long long)t1.QuadPart;
++    if ((unsigned long long)t1.QuadPart - s_split_last > 5ull * s_split_freq) split_report((unsigned long long)t1.QuadPart);
++}
++
+ /* Feed the parameters of the method in progress to the survey and the
+  * executor, up to PUT. */
+-static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
++static void pb_consume_inner(const uint8_t *mem, uint32_t put, uint32_t *words)
+ {
+     if(register_span_enabled<0) {
+         const char *option=getenv("PUNISHER_REGISTER_SPANS");
+@@ -506,6 +603,7 @@
+         uint32_t param = *(const uint32_t *)(mem + (0x80000000u | s_get));
+ 
+         if (s_scan_enabled) note(s_pend_subch, m);
++        if (s_split > 0 && m == 0x17FCu && param) s_split_draws[split_region()]++;
+         /* Same walk, two consumers: the survey counts, the executor
+          * acts. Keeping them on one decode means they can never
+          * disagree about what the stream said. */

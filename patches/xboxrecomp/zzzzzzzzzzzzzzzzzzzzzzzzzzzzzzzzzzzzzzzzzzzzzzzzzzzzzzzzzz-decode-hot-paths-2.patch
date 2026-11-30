@@ -1,0 +1,189 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -2445,34 +2445,65 @@
+                    : (float)(s_gpu.zstencil_clear >> 8);
+ }
+ 
+-static float *zbuf_current(int create)
++static int decode_mode(void), decode_level(void);
++/* PUNISHER_DECODE_FAST: a Z clear of the software depth buffer (read only by
++ * the CPU rasteriser, whose 1.2 MB fill ran at every clear) is recorded and
++ * applied at the buffer's next use instead. Same contents at every read. */
++static int s_zbuf_pending[4];
++static float s_zbuf_pending_value[4];
++
++static int zbuf_slot(int create)
+ {
+     int i;
+     size_t k;
+ 
+     for (i = 0; i < 4; i++)
+         if (s_zbufs[i].z && s_zbufs[i].offset == s_gpu.zeta_offset)
+-            return s_zbufs[i].z;
++            return i;
+     if (!create)
+-        return NULL;
++        return -1;
+     i = s_zbuf_next++ & 3;
+     if (!s_zbufs[i].z)
+         s_zbufs[i].z = (float *)malloc(sizeof(float) * NV_ZBUF_W * NV_ZBUF_H);
+     if (!s_zbufs[i].z)
+-        return NULL;
++        return -1;
+     s_zbufs[i].offset = s_gpu.zeta_offset;
++    s_zbuf_pending[i] = 0;
+     for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
+         s_zbufs[i].z[k] = 3.4e38f;
++    return i;
++}
++
++static float *zbuf_current(int create)
++{
++    int i = zbuf_slot(create);
++    size_t k;
++
++    if (i < 0)
++        return NULL;
++    if (s_zbuf_pending[i]) {
++        for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
++            s_zbufs[i].z[k] = s_zbuf_pending_value[i];
++        s_zbuf_pending[i] = 0;
++    }
+     return s_zbufs[i].z;
+ }
+ 
+ static void zbuf_clear(void)
+ {
+-    float *z = zbuf_current(1), v = zclear_value();
++    int i = zbuf_slot(1);
++    float v = zclear_value();
+     size_t k;
+-    if (z)
+-        for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
+-            z[k] = v;
++    if (i < 0)
++        return;
++    if (decode_level() >= 2) {
++        s_zbuf_pending[i] = 1;
++        s_zbuf_pending_value[i] = v;
++        return;
++    }
++    s_zbuf_pending[i] = 0;
++    for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
++        s_zbufs[i].z[k] = v;
+ }
+ 
+ static int depth_pass(float z, float stored)
+@@ -3563,12 +3594,17 @@
+  * work below (decode_hot_paths); PUNISHER_DECODE_VERIFY=1 also runs the
+  * reference forms and stops on any difference. Unset: the reference forms. */
+ static int s_decode_mode=-1; /* 0 reference, 1 fast, 2 fast + verify */
++/* PUNISHER_DECODE_FAST=1: the first set of fast forms; =2 also the second
++ * (lazy depth clear, per-batch attribute readers). Verify mode: both sets. */
++static int s_decode_level;
+ static int decode_mode(void) {
+     if(s_decode_mode<0){const char *fast=getenv("PUNISHER_DECODE_FAST"),*verify=getenv("PUNISHER_DECODE_VERIFY");
+-        s_decode_mode=(verify&&verify[0]=='1')?2:(fast&&fast[0]=='1')?1:0;
+-        fprintf(stderr,"[DECODE FAST] mode=%d\n",s_decode_mode);}
++        s_decode_mode=(verify&&verify[0]=='1')?2:(fast&&(fast[0]=='1'||fast[0]=='2'))?1:0;
++        s_decode_level=s_decode_mode==2?2:s_decode_mode?(fast[0]-'0'):0;
++        fprintf(stderr,"[DECODE FAST] mode=%d level=%d\n",s_decode_mode,s_decode_level);}
+     return s_decode_mode;
+ }
++static int decode_level(void){decode_mode();return s_decode_level;}
+ static void decode_mismatch(const char *what) {
+     fprintf(stderr,"[STOP] decode fast-path mismatch: %s\n",what);fflush(stderr);exit(92);
+ }
+@@ -3584,6 +3620,48 @@
+     if(mode==2&&fast!=reference)decode_mismatch("finite test");
+     return fast;
+ }
++/* fetch_attr with the per-attribute setup done once per batch: memory base,
++ * element size and the inline/guest/absent decision. Same defaults, bounds
++ * checks and conversions as fetch_attr for every index. */
++typedef struct { const uint8_t *p; uint64_t offset; uint32_t stride, type, size, bytes, kind; } AttrReader;
++enum { READER_ABSENT, READER_INLINE, READER_GUEST };
++static void reader_init(AttrReader *r, const VertexAttr *a) {
++    r->offset=a->offset;r->stride=a->stride;r->type=a->type;r->size=a->size;r->bytes=attr_elem_bytes(a);
++    if(!a->size||!a->stride)r->kind=READER_ABSENT;
++    else if(s_gpu.inline_active){r->kind=READER_INLINE;r->p=(const uint8_t *)s_gpu.inline_buf;}
++    else if(!a->offset)r->kind=READER_ABSENT;
++    else{r->kind=READER_GUEST;r->p=(const uint8_t *)xbox_GetMemoryOffset();}
++}
++static inline int reader_fetch(const AttrReader *r, uint32_t index, float out[4]) {
++    const uint8_t *p;uint32_t i;
++    out[0]=out[1]=out[2]=0.0f;out[3]=1.0f;
++    if(r->kind==READER_GUEST){uint64_t at=r->offset+(uint64_t)index*r->stride;
++        if(!guest_span_ok(at,r->bytes))return 0;p=r->p+at;}
++    else if(r->kind==READER_INLINE){size_t at=(size_t)r->offset+(size_t)index*r->stride;
++        if(at+4>(size_t)s_gpu.inline_count*4)return 0;p=r->p+at;}
++    else return 0;
++    switch(r->type){
++    case 0:out[0]=(float)p[2]/255.0f;out[1]=(float)p[1]/255.0f;out[2]=(float)p[0]/255.0f;out[3]=(float)p[3]/255.0f;return 1;
++    case 2:for(i=0;i<r->size&&i<4;i++)out[i]=((const float *)p)[i];return 1;
++    case 4:for(i=0;i<r->size&&i<4;i++)out[i]=(float)p[i]/255.0f;return 1;
++    case 1:for(i=0;i<r->size&&i<4;i++)out[i]=(float)((const int16_t *)p)[i]/32767.0f;return 1;
++    case 5:for(i=0;i<r->size&&i<4;i++)out[i]=(float)((const int16_t *)p)[i];return 1;
++    case 6:{uint32_t v=*(const uint32_t *)p;
++        out[0]=(float)((int32_t)(v<<21)>>21)/1023.0f;out[1]=(float)((int32_t)(v<<10)>>21)/1023.0f;out[2]=(float)((int32_t)v>>22)/511.0f;return 1;}
++    default:return 0;
++    }
++}
++/* Fast mode reads through the batch's reader; verify mode also runs
++ * fetch_attr and stops on any difference in result or values. */
++static inline int batch_fetch(const AttrReader *r, const VertexAttr *a, uint32_t index, float out[4]) {
++    int got;
++    if(s_decode_level<2)return fetch_attr(a,index,out);
++    got=reader_fetch(r,index,out);
++    if(s_decode_mode==2){float ref[4];int expect=fetch_attr(a,index,ref);
++        if(expect!=got||memcmp(ref,out,16))decode_mismatch("attribute fetch");}
++    return got;
++}
++
+ /* Triangle list for the current primitive; returns the index count. The
+  * primitive and winding option are immutable within a batch, so the fast
+  * form decides them once. */
+@@ -3659,16 +3737,20 @@
+     /* Attribute selection is immutable within a batch; the fast form hoists it. */
+     const int fast_attrs=decode_mode()!=0;
+     const VertexAttr *hoisted_color=fast_attrs?color_attr():NULL,*hoisted_texcoord=fast_attrs?texcoord_attr():NULL;
++    AttrReader readers[8];
+     for(uint32_t vertex=0;vertex<vertices;++vertex){uint32_t index=vertex_indices[vertex];
+         const VertexAttr *color=fast_attrs?hoisted_color:color_attr(),*texcoord=fast_attrs?hoisted_texcoord:texcoord_attr();
++        if(s_decode_level>=2&&!vertex){reader_init(&readers[0],&s_gpu.attr[0]);reader_init(&readers[1],&s_gpu.attr[1]);
++            reader_init(&readers[2],&s_gpu.attr[2]);reader_init(&readers[3],color);reader_init(&readers[4],texcoord);
++            for(unsigned st=1;st<4;++st)reader_init(&readers[4+st],&s_gpu.attr[9+st]);}
+         if(s_decode_mode==2&&(color!=color_attr()||texcoord!=texcoord_attr()))decode_mismatch("attribute selection");
+         float (*v)[4]=inputs[vertex];float position[4];uint32_t flags=1;
+-        if(!fetch_attr(&s_gpu.attr[0],index,position))return 1; /* entire batch rejected */
+-        if(s_gpu.attr[1].size)fetch_attr(&s_gpu.attr[1],index,v[1]);else memcpy(v[1],s_gpu.imm_attr[1],16);
+-        if(fetch_attr(&s_gpu.attr[2],index,v[2]))flags|=4;
+-        if(fetch_attr(color,index,v[3]))flags|=8;
+-        fetch_attr(texcoord,index,v[4]);
+-        for(unsigned st=1;st<4;++st)fetch_attr(&s_gpu.attr[9+st],index,v[4+st]);
++        if(!batch_fetch(&readers[0],&s_gpu.attr[0],index,position))return 1; /* entire batch rejected */
++        if(s_gpu.attr[1].size)batch_fetch(&readers[1],&s_gpu.attr[1],index,v[1]);else memcpy(v[1],s_gpu.imm_attr[1],16);
++        if(batch_fetch(&readers[2],&s_gpu.attr[2],index,v[2]))flags|=4;
++        if(batch_fetch(&readers[3],color,index,v[3]))flags|=8;
++        batch_fetch(&readers[4],texcoord,index,v[4]);
++        for(unsigned st=1;st<4;++st)batch_fetch(&readers[4+st],&s_gpu.attr[9+st],index,v[4+st]);
+         if(!batch_finite(position,4)||!batch_finite(v[1],28))return 0; /* lanes 1..7 */
+         if(!nv2a_fixed_prepare(mode,(const float *)&s_reg[0x0480/4],s_gpu.composite,position,v[1],v[0],&v[2][3]))return 1;
+         if(!batch_finite(v[0],4)||!batch_finite(&v[2][3],1))return 0;
+@@ -3763,6 +3845,8 @@
+     const int tagged=decode_mode()!=0;
+     if(tagged){if(++cache_epoch==0){memset(cache_tag,0,sizeof cache_tag);cache_epoch=1;}}
+     else memset(cache_slot,0xFF,sizeof cache_slot);
++    AttrReader lane_readers[16];
++    if(s_decode_level>=2&&compact)for(unsigned lane=0;lane<attribute_count;++lane)reader_init(&lane_readers[lane],&s_gpu.attr[attributes[lane]]);
+     for(uint32_t i=0;i<n;++i) {
+         uint32_t index=s_gpu.idx[i],hash=index&4095u;
+         if((tagged?cache_tag[hash]==cache_epoch:cache_slot[hash]!=UINT32_MAX) && cache_index[hash]==index){stream[i]=cache_slot[hash];continue;}
+@@ -3774,6 +3858,7 @@
+                 unsigned attr=attributes[lane];
+                 if(!used_inputs)memset(destination,0,16); /* dummy: never read guest memory */
+                 else if(!s_gpu.attr[attr].size && attr<NV_VERTEX_ATTRS)memcpy(destination,s_gpu.imm_attr[attr],16);
++                else if(s_decode_level>=2)batch_fetch(&lane_readers[lane],&s_gpu.attr[attr],index,destination);
+                 else fetch_attr(&s_gpu.attr[attr],index,destination);
+             }
+         } else {

@@ -1,0 +1,18 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3484,9 +3484,14 @@
+ 
+     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
+         return;
++    unsigned transform_kind=batch_uses_program()?2:3;
++    uint64_t transform_begin=gpu_profile_begin();
+     for (i = 0; i < n; i++)
+-        if (!transform_vertex(s_gpu.idx[i], &s_xf[i]))
++        if (!transform_vertex(s_gpu.idx[i], &s_xf[i])) {
++            gpu_profile_end(transform_kind,transform_begin);
+             return;                                    /* no program loaded */
++        }
++    gpu_profile_end(transform_kind,transform_begin);
+     xf_set_viewport();
+     {
+         const VertexAttr *tc = texcoord_attr();

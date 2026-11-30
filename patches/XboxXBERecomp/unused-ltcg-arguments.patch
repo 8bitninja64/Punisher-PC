@@ -1,0 +1,47 @@
+--- a/tools/recomp/main.cpp
++++ b/tools/recomp/main.cpp
+@@ -123,9 +123,9 @@
+             std::vector<std::string> locs;
+             for (auto& x : *a) {
+                 std::string s = x.value<std::string>().value_or("");
+-                static const std::set<std::string> known{"stack", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp"};
+-                if (!known.count(s)) return fail("\"" + s + "\" is not stack, eax, ebx, ecx, edx, esi, edi or ebp");
+-                if (s != "stack" && std::count(locs.begin(), locs.end(), s)) return fail(s + " holds two arguments");
++                static const std::set<std::string> known{"unused", "stack", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp"};
++                if (!known.count(s)) return fail("\"" + s + "\" is not unused, stack, eax, ebx, ecx, edx, esi, edi or ebp");
++                if (s != "stack" && s != "unused" && std::count(locs.begin(), locs.end(), s)) return fail(s + " holds two arguments");
+                 locs.push_back(s);
+             }
+             cfg.abi[name] = locs;
+--- a/runtime/xdk/hle.h
++++ b/runtime/xdk/hle.h
+@@ -75,7 +75,7 @@
+ #define IMAGE_ABI(X)
+ #endif
+ namespace hle {
+-enum Loc : uint8_t { stack, eax, ecx, edx, ebx, esi, edi, ebp };
++enum Loc : uint8_t { stack, eax, ecx, edx, ebx, esi, edi, ebp, unused };
+ constexpr int kMaxArgs = 16;
+ struct Map {
+     bool mapped = false;
+@@ -117,8 +117,10 @@
+ inline constexpr uint32_t X86Context::* kReg[] = {nullptr, &X86Context::eax, &X86Context::ecx, &X86Context::edx,
+                                                  &X86Context::ebx, &X86Context::esi, &X86Context::edi, &X86Context::ebp};
+ // API argument i at the function's entry, 0 past the map
+-inline uint32_t Read(const X86Context& ctx, const Map& m, int i) {
++inline uint32_t Read(X86Context& ctx, const Map& m, int i) {
+     if (i >= m.n) return 0;
++    // Eliminated by LTCG: no guest value exists. Never fabricate one for the host.
++    if (m.loc[i] == unused) x86_trap(ctx, 0, "host read of an eliminated ABI argument");
+     return m.loc[i] == stack ? ::kernel::R32(ctx.esp + 4 + 4 * uint32_t(m.slot[i])) : ctx.*kReg[m.loc[i]];
+ }
+ // S::map is the function's map
+@@ -134,7 +136,7 @@
+     uint32_t pushed[kMaxArgs] = {}, n = 0, i = 0;
+     for (uint32_t v : args) {
+         if (m.loc[i] == stack) pushed[n++] = v;
+-        else ctx.*kReg[m.loc[i]] = v;
++        else if (m.loc[i] != unused) ctx.*kReg[m.loc[i]] = v;
+         i++;
+     }
+     uint32_t r = ::kernel::CallGuest(ctx, fn, pushed, n);

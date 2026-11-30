@@ -1,0 +1,11 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3557,7 +3557,7 @@
+         out->border_color=t->border_color;out->cube=t->cube;out->valid=t->valid;
+     }
+     if (textures[0].valid) batch.texture=&textures[0];
+-    nv2a_pb_exec_submit();
++    nv2a_pb_exec_flush(); /* Drain software work; the backend owns queued inputs. */
+     if(!s_program_draw(&surf,&batch,&raw))return 0;
+     s_gpu.batches_program++;s_gpu.verts_program+=n;s_gpu.tris_drawn+=count/3;note_drawn();
+     return 1;

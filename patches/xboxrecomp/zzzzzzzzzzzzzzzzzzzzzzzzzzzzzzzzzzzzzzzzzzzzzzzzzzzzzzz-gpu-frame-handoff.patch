@@ -1,0 +1,260 @@
+--- a/src/video/fb_present.c
++++ b/src/video/fb_present.c
+@@ -64,6 +64,15 @@
+ static uint32_t     *s_present[2];
+ static HANDLE s_frame_ready; /* protected by s_present_lock, including close */
+ static unsigned long long s_present_serial;
++/* The latest flip as a GPU hand-off frame (gpu_present.h): its shared
++ * handle, or NULL when the latest flip was copied into s_present. Also
++ * protected by s_present_lock. The hand-off is used only while no PVIDEO
++ * overlay needs compositing over CPU pixels, and is switched off for good if
++ * the window cannot show one. */
++static void         *s_present_gpu;
++static volatile LONG s_pvideo_active;
++static volatile LONG s_gpu_handoff_failed;
++static unsigned long long s_gpu_frames, s_cpu_frames;
+ static LONG          s_present_idx = -1;   /* -1 until the first flip */
+ static SRWLOCK       s_present_lock = SRWLOCK_INIT;
+ 
+@@ -169,7 +178,25 @@
+         return;
+     if (getenv("RECOMP_FB_VA"))
+         return;                       /* pinned: leave the old path alone */
++    if (g_fb_gpu_frame && !s_gpu_handoff_failed && !s_pvideo_active && gpu_present_active()
++            && pitch == s_fb_width * 4 && s_fb_aa_sy == 1) {
++        void *handle = NULL;
++        if (g_fb_gpu_frame(fb_va, pitch, s_fb_width, s_fb_height, &handle) && handle) {
++            AcquireSRWLockExclusive(&s_present_lock);
++            s_present_gpu = handle;
++            ++s_present_serial;
++            ++s_gpu_frames;
++            if (s_frame_ready && !SetEvent(s_frame_ready)) {
++                fprintf(stderr,"[PRESENT ERROR] frame event signal failed (%lu)\n",GetLastError());
++                ExitProcess(96);
++            }
++            ReleaseSRWLockExclusive(&s_present_lock);
++            return;
++        }
++    }
+     AcquireSRWLockExclusive(&s_present_lock);
++    s_present_gpu = NULL;
++    ++s_cpu_frames;
+     next = (s_present_idx == 0) ? 1 : 0;
+     if (!s_present[next]) {
+         s_present[next] = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height,
+@@ -216,12 +243,16 @@
+     ReleaseSRWLockExclusive(&s_present_lock);
+ }
+ 
+-static int fb_copy_presented_frame(uint32_t *dst, unsigned long long *serial)
++static int fb_copy_presented_frame(uint32_t *dst, unsigned long long *serial, void **gpu)
+ {
+     int copied = 0;
+ 
+     AcquireSRWLockShared(&s_present_lock);
+-    if (s_present_idx >= 0) {
++    *gpu = s_present_gpu;
++    if (s_present_gpu) {
++        copied = 2;
++        *serial = s_present_serial;
++    } else if (s_present_idx >= 0) {
+         memcpy(dst, s_present[s_present_idx],
+                (size_t)s_fb_width * s_fb_height * 4);
+         copied = 1;
+@@ -611,7 +642,30 @@
+             TranslateMessage(&msg);
+             DispatchMessageA(&msg);
+         }
+-        if (s_rgb && fb_copy_presented_frame(s_rgb, &serial)) {
++        void *gpu_frame = NULL;
++        int kind = s_rgb ? fb_copy_presented_frame(s_rgb, &serial, &gpu_frame) : 0;
++        if (g_fb_gpu_frame && !fb_pinned) {
++            /* Whether a PVIDEO overlay wants compositing: then the flip keeps
++             * the CPU copy so fb_overlay can draw over it. */
++            uint32_t regs[0x1000 / 4];
++            LONG want = s_pvideo_source != NULL;
++            if (!want && nv2a_hook_pvideo_snapshot(regs) && !(regs[NV_PVIDEO_STOP / 4] & 1u)
++                    && (regs[NV_PVIDEO_BUFFER / 4] & 0x11u))
++                want = 1;
++            InterlockedExchange(&s_pvideo_active, want);
++        }
++        if (kind == 2) {
++            /* A GPU hand-off frame: drawn from the shared texture. */
++            if (!on_change || serial != displayed_serial || repaint) {
++                int r = gpu_present_shared(gpu_frame);
++                if (!r) {
++                    fprintf(stderr, "[PRESENT] GPU frame hand-off failed; using CPU frames\n");
++                    InterlockedExchange(&s_gpu_handoff_failed, 1);
++                }
++                paced = r & 1; shown = r != 0;
++                displayed_serial = serial; repaint = 0;
++            }
++        } else if (kind == 1) {
+             /* A finished frame, published by the flip. Copied into s_rgb so
+              * the dump path and GDI see one consistent image even if the
+              * next flip lands mid-blit. */
+--- a/src/video/gpu_present.c
++++ b/src/video/gpu_present.c
+@@ -125,9 +125,37 @@
+     sd.Windowed          = TRUE;
+     sd.SwapEffect        = DXGI_SWAP_EFFECT_DISCARD;
+ 
+-    hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
+-                                       NULL, 0, D3D11_SDK_VERSION, &sd,
+-                                       &s_chain, &s_dev, NULL, &s_ctx);
++    {
++        /* RECOMP_PRESENT_ADAPTER=performance: the hardware adapter with the
++         * most dedicated memory, the same choice a back end makes for its own
++         * device, so a GPU frame hand-off (gpu_present.h) can share textures
++         * on hybrid laptops. Default: the system's default adapter. */
++        const char *pick = getenv("RECOMP_PRESENT_ADAPTER");
++        IDXGIAdapter1 *chosen = NULL;
++        if (pick && !strcmp(pick, "performance")) {
++            IDXGIFactory1 *factory = NULL;
++            if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory))) {
++                SIZE_T memory = 0;
++                UINT i;
++                IDXGIAdapter1 *a = NULL;
++                for (i = 0; IDXGIFactory1_EnumAdapters1(factory, i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
++                    DXGI_ADAPTER_DESC1 d;
++                    IDXGIAdapter1_GetDesc1(a, &d);
++                    if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && (!chosen || d.DedicatedVideoMemory > memory)) {
++                        if (chosen) IDXGIAdapter1_Release(chosen);
++                        chosen = a; memory = d.DedicatedVideoMemory;
++                    } else
++                        IDXGIAdapter1_Release(a);
++                }
++                IDXGIFactory1_Release(factory);
++            }
++        }
++        hr = D3D11CreateDeviceAndSwapChain((IDXGIAdapter *)chosen,
++                                           chosen ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
++                                           NULL, 0, NULL, 0, D3D11_SDK_VERSION, &sd,
++                                           &s_chain, &s_dev, NULL, &s_ctx);
++        if (chosen) IDXGIAdapter1_Release(chosen);
++    }
+     if (FAILED(hr)) {
+         fprintf(stderr, "  [D3D] device/swap chain failed (0x%08lX); staying on GDI\n",
+                 (unsigned long)hr);
+@@ -178,15 +206,77 @@
+ /* Returns 0 when nothing was shown: the window is occluded or the display
+  * is off, and Present does not wait for vsync then -- the caller must pace
+  * itself instead of spinning. The pixels are read before this returns. */
++static int draw_frame(void);
++
+ int gpu_present_frame(const uint32_t *pixels)
+ {
++    if (!s_rtv || !pixels)
++        return 0;
++    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_frame, 0, NULL,
++                                          pixels, s_w * 4, 0);
++    return draw_frame();
++}
++
++/* GPU hand-off frames (gpu_present.h). Opened once per shared handle; the
++ * back end keeps a small fixed ring, so a few cached slots suffice. */
++int (*g_fb_gpu_frame)(uint32_t, uint32_t, uint32_t, uint32_t, void **) = NULL;
++#define SHARED_SLOTS 8
++static void              *s_shared_handle[SHARED_SLOTS];
++static ID3D11Texture2D   *s_shared_tex[SHARED_SLOTS];
++static IDXGIKeyedMutex   *s_shared_mutex[SHARED_SLOTS];
++
++int gpu_present_shared(void *handle)
++{
++    int i, slot = -1;
++    D3D11_TEXTURE2D_DESC d;
++    if (!s_rtv || !handle)
++        return 0;
++    for (i = 0; i < SHARED_SLOTS; i++)
++        if (s_shared_handle[i] == handle) { slot = i; break; }
++    if (slot < 0) {
++        for (i = 0; i < SHARED_SLOTS && s_shared_handle[i]; i++) {}
++        if (i == SHARED_SLOTS) return 0;
++        HRESULT hr = ID3D11Device_OpenSharedResource(s_dev, (HANDLE)handle, &IID_ID3D11Texture2D,
++                                                     (void **)&s_shared_tex[i]);
++        if (FAILED(hr)) {
++            fprintf(stderr, "  [D3D] shared frame open failed (0x%08lX); is the presenter on the"
++                    " renderer's adapter (RECOMP_PRESENT_ADAPTER=performance)?\n", (unsigned long)hr);
++            return 0;
++        }
++        if (FAILED(ID3D11Texture2D_QueryInterface(s_shared_tex[i], &IID_IDXGIKeyedMutex,
++                                                  (void **)&s_shared_mutex[i]))) {
++            ID3D11Texture2D_Release(s_shared_tex[i]); s_shared_tex[i] = NULL;
++            return 0;
++        }
++        ID3D11Texture2D_GetDesc(s_shared_tex[i], &d);
++        if (d.Width != s_w || d.Height != s_h || d.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
++            IDXGIKeyedMutex_Release(s_shared_mutex[i]); s_shared_mutex[i] = NULL;
++            ID3D11Texture2D_Release(s_shared_tex[i]); s_shared_tex[i] = NULL;
++            return 0;
++        }
++        s_shared_handle[i] = handle;
++        slot = i;
++    }
++    {
++        HRESULT hr = IDXGIKeyedMutex_AcquireSync(s_shared_mutex[slot], 0, 1000);
++        if (hr != S_OK) {
++            fprintf(stderr, "  [D3D] shared frame lock failed (0x%08lX)\n", (unsigned long)hr);
++            return 0;
++        }
++    }
++    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s_frame,
++                                     (ID3D11Resource *)s_shared_tex[slot]);
++    IDXGIKeyedMutex_ReleaseSync(s_shared_mutex[slot], 0);
++    return draw_frame() | 2;
++}
++
++static int draw_frame(void)
++{
+     static const float black[4] = {0, 0, 0, 1};
+     D3D11_VIEWPORT vp;
+     uint32_t cw, ch;
+     float sx, sy;
+ 
+-    if (!s_rtv || !pixels)
+-        return 0;
+     client_size(&cw, &ch);
+     if (cw != s_bw || ch != s_bh) {
+         /* The window was resized (or went fullscreen): a back buffer its size. */
+@@ -198,8 +288,6 @@
+             return 0;
+         s_bw = cw; s_bh = ch;
+     }
+-    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_frame, 0, NULL,
+-                                          pixels, s_w * 4, 0);
+     ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_rtv, NULL);
+     ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_rtv, black);
+     /* The largest rectangle of the display shape that fits, centred
+@@ -237,6 +325,12 @@
+ 
+ void gpu_present_shutdown(void)
+ {
++    int i;
++    for (i = 0; i < SHARED_SLOTS; i++) {
++        if (s_shared_mutex[i]) { IDXGIKeyedMutex_Release(s_shared_mutex[i]); s_shared_mutex[i] = NULL; }
++        if (s_shared_tex[i]) { ID3D11Texture2D_Release(s_shared_tex[i]); s_shared_tex[i] = NULL; }
++        s_shared_handle[i] = NULL;
++    }
+     if (s_ps)    { ID3D11PixelShader_Release(s_ps);           s_ps = NULL; }
+     if (s_vs)    { ID3D11VertexShader_Release(s_vs);          s_vs = NULL; }
+     if (s_samp)  { ID3D11SamplerState_Release(s_samp);        s_samp = NULL; }
+--- a/src/video/gpu_present.h
++++ b/src/video/gpu_present.h
+@@ -20,6 +20,17 @@
+  * buffer's ID3D11RenderTargetView* bound; wndproc sees each window message
+  * first and returns nonzero to consume it (the game then never sees that
+  * key; WM_CLOSE/WM_DESTROY are never offered). The GDI path has no overlay. */
++/* Optional GPU frame hand-off. Called by the flip on the executor thread
++ * before the CPU copy of the front buffer. A back end that still holds the
++ * finished frame in a GPU texture copies it into a shared texture (legacy
++ * shared handle, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, B8G8R8A8, exactly
++ * width x height, used with key 0 as a plain lock) and returns nonzero with
++ * its handle; the window then draws it without touching guest memory. Zero
++ * keeps the CPU copy. NULL by default. */
++extern int (*g_fb_gpu_frame)(uint32_t fb_va, uint32_t pitch, uint32_t width,
++                             uint32_t height, void **shared_handle);
++/* Draw a hand-off frame (see above); 0 when it could not be shown. */
++int  gpu_present_shared(void *shared_handle);
+ extern void (*g_fb_overlay_init)(HWND hwnd, void *device, void *context);
+ extern void (*g_fb_overlay_draw)(void *render_target, uint32_t width, uint32_t height);
+ extern int  (*g_fb_overlay_wndproc)(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);

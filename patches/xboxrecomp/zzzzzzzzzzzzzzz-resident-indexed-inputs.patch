@@ -1,0 +1,61 @@
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -117,6 +117,8 @@
+     const float (*constants)[4];
+     const float (*inputs)[16][4];
+     uint32_t count;
++    const uint32_t *indices; /* optional triangle-list indices */
++    uint32_t vertex_count; /* input count when indices are present */
+     float scale[4]; /* AA x/y, near-plane offset, near-plane enable */
+     float legacy[4]; /* texel-space legacy U/V scale */
+ } Nv2aProgramBatch;
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3494,6 +3494,8 @@
+ 
+ static int try_program_backend(void) {
+     static float (*inputs)[16][4];
++    static uint32_t stream[21844],triangles[65532];
++    uint32_t cache_index[4096],cache_slot[4096],vertices=0,used_inputs=0;
+     uint32_t program[136][4], instructions, count=0, n=s_gpu.idx_count;
+     float constants[192][4];
+     Nv2aProgramBatch raw;
+@@ -3505,21 +3507,29 @@
+     if(n<3 || n>21844)return 0;
+     instructions=nv2a_vsh_export(program,constants);if(!instructions)return 0;
+     if(!inputs)inputs=malloc(65532u*sizeof *inputs);if(!inputs)return 0;
++    for(uint32_t i=0;i<instructions;++i) {
++        const uint32_t *ins=program[i];
++        if(((ins[2]>>26)&3)==2 || ((ins[2]>>11)&3)==2 || ((ins[3]>>28)&3)==2)used_inputs|=1u<<((ins[1]>>9)&15);
++    }
++    memset(cache_slot,0xFF,sizeof cache_slot);
++    for(uint32_t i=0;i<n;++i) {
++        uint32_t index=s_gpu.idx[i],hash=index&4095u;
++        if(cache_slot[hash]!=UINT32_MAX && cache_index[hash]==index){stream[i]=cache_slot[hash];continue;}
++        memset(inputs[vertices],0,sizeof inputs[vertices]);
++        for(unsigned attr=0;attr<16;++attr)if(used_inputs&(1u<<attr)) {
++            if(!s_gpu.attr[attr].size && attr<NV_VERTEX_ATTRS)memcpy(inputs[vertices][attr],s_gpu.imm_attr[attr],16);
++            else fetch_attr(&s_gpu.attr[attr],index,inputs[vertices][attr]);
++        }
++        cache_index[hash]=index;cache_slot[hash]=vertices;stream[i]=vertices++;
++    }
+     for(uint32_t i=0;i+2<n;i+=(s_gpu.prim==NV_PRIM_TRIANGLES?3:1)) {
+         uint32_t slots[3]={i,i+1,i+2};
+         if(s_gpu.prim==NV_PRIM_TRIANGLE_FAN){slots[0]=0;slots[1]=i+1;}
+         if(s_gpu.prim==NV_PRIM_TRIANGLE_STRIP && (i&1) && strip_alt_winding()){slots[0]=i+1;slots[1]=i;}
+-        for(unsigned k=0;k<3;++k) {
+-            uint32_t index=s_gpu.idx[slots[k]];
+-            for(unsigned attr=0;attr<16;++attr) {
+-                if(!s_gpu.attr[attr].size && attr<NV_VERTEX_ATTRS)memcpy(inputs[count][attr],s_gpu.imm_attr[attr],16);
+-                else fetch_attr(&s_gpu.attr[attr],index,inputs[count][attr]);
+-            }
+-            ++count;
+-        }
++        for(unsigned k=0;k<3;++k)triangles[count++]=stream[slots[k]];
+     }
+     memset(&raw,0,sizeof raw);raw.program=&program[0][0];raw.instructions=instructions;
+-    raw.constants=(const float (*)[4])constants;raw.inputs=(const float (*)[16][4])inputs;raw.count=count;
++    raw.constants=(const float (*)[4])constants;raw.inputs=(const float (*)[16][4])inputs;raw.count=count;raw.indices=triangles;raw.vertex_count=vertices;
+     raw.scale[0]=s_gpu.aa_sx;raw.scale[1]=s_gpu.aa_sy;raw.scale[2]=constants[59][2];
+     {const char *near_option=getenv("RECOMP_CLIP_NEAR_Z");raw.scale[3]=!(near_option&&near_option[0]=='0');}
+     raw.legacy[0]=raw.legacy[1]=1;

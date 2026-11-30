@@ -1,0 +1,104 @@
+diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
+index a6a3657..4c020f9 100644
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -1,3 +1,5 @@
++extern int xbox_CpuTryInterrupt(void);
++extern void xbox_CpuEndInterrupt(void);
+ /*
+  * MCPX APU Core - Standalone extraction from xemu
+  *
+@@ -263,10 +265,12 @@ static int apu_call_isr(void)
+     fn = routine ? recomp_lookup(routine) : NULL;
+     if (!fn)
+         return -1;
++    if (!xbox_CpuTryInterrupt()) return 0;
+     g_esp -= 4; *(uint32_t *)(g_apu_ram_ptr + g_esp) = context;
+     g_esp -= 4; *(uint32_t *)(g_apu_ram_ptr + g_esp) = kint;
+     g_esp -= 4; *(uint32_t *)(g_apu_ram_ptr + g_esp) = 0xDEADBEEFu;
+     { int _irql = xbox_IrqlEnterInterrupt(16); fn(); xbox_IrqlLeaveInterrupt(_irql); }
++    xbox_CpuEndInterrupt();
+     {
+         static unsigned n;
+         if (n++ < 3) {
+diff --git a/src/usb/ohci.c b/src/usb/ohci.c
+index 5462e9a..606acb5 100644
+--- a/src/usb/ohci.c
++++ b/src/usb/ohci.c
+@@ -1,3 +1,5 @@
++extern int xbox_CpuTryInterrupt(void);
++extern void xbox_CpuEndInterrupt(void);
+ /*
+  * ohci.c -- OHCI 1.0a host controller registers for the MCPX.
+  *
+@@ -919,11 +921,13 @@ static int ohci_isr_call(int index)
+         return -1;
+     }
+ 
++    if (!xbox_CpuTryInterrupt()) return 0;
+     g_esp -= 4; *(uint32_t *)(mem + g_esp) = context;      /* arg 2 */
+     g_esp -= 4; *(uint32_t *)(mem + g_esp) = kinterrupt;   /* arg 1 */
+     g_esp -= 4; *(uint32_t *)(mem + g_esp) = 0xDEADBEEFu;  /* return address */
+ 
+     { int _irql = xbox_IrqlEnterInterrupt(16); fn(); xbox_IrqlLeaveInterrupt(_irql); }
++    xbox_CpuEndInterrupt();
+     return (int)(g_eax & 1u);
+ }
+ 
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+index 47491e5..eb7831a 100644
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -266,14 +266,15 @@ extern RECOMP_TLS uint32_t g_eflags; /* EFLAGS image: pushfd, popfd, calls */
+  * here.
+  *
+  * recomp_pushfd builds the pushed word from g_eflags, with DF from g_df,
+- * which std/cld keep. cli and sti do not update IF (they have no lift that
+- * touches it), so a pushfd after them reports the IF of the last popfd image:
+- * set, unless the guest popped it clear. */
++ * which std/cld keep. CLI/STI and POPFD update IF through the runtime
++ * maskable-interrupt serialization hook. */
++void xbox_CpuSetInterruptFlag(int enabled);
+ #define RECOMP_EFL_WRITABLE 0x00247FD5u
+ static inline uint32_t recomp_pushfd(void) {
+     return (g_eflags & ~0x400u) | 0x2u | (g_df ? 0x400u : 0u);
+ }
+ static inline void recomp_popfd(uint32_t v) {
++    xbox_CpuSetInterruptFlag((v & 0x200u) != 0);
+     g_eflags = (v & RECOMP_EFL_WRITABLE) | 0x2u;
+     g_df = (int)((v >> 10) & 1u);
+ }
+diff --git a/tools/recomp/lifter.py b/tools/recomp/lifter.py
+index 4174bca..80c638b 100644
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -1875,6 +1875,8 @@ class Lifter:
+         # arithmetic flags into it right before a pushfd (publish_flags), so
+         # this arm only pushes; recomp_pushfd adds DF from g_df and bit 1.
+         # popfd loads the image, and the jcc after it reads g_eflags.
++        if m in ("cli", "sti"):
++            return [f"xbox_CpuSetInterruptFlag({1 if m == 'sti' else 0}); /* {m} */"]
+         if m == "pushfd":
+             return ["PUSH32(esp, recomp_pushfd()); /* pushfd */"]
+         if m == "popfd":
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -1,3 +1,5 @@
++extern int xbox_CpuTryInterrupt(void);
++extern void xbox_CpuEndInterrupt(void);
+ /**
+  * kernel_bridge.c - Bridge between translated game code and kernel functions
+  *
+@@ -2785,10 +2787,12 @@
+     if (!fn)
+         return -1;
+ 
++    if (!xbox_CpuTryInterrupt()) return 0;
+     g_esp -= 4; BRIDGE_MEM32(g_esp) = context;
+     g_esp -= 4; BRIDGE_MEM32(g_esp) = kint;
+     g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
+     { int _irql = xbox_IrqlEnterInterrupt(16); fn(); xbox_IrqlLeaveInterrupt(_irql); }
++    xbox_CpuEndInterrupt();
+     return (int)(g_eax & 1u);
+ }
+ 

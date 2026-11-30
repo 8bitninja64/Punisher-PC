@@ -1,0 +1,51 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -2327,6 +2327,7 @@
+ static struct { uint32_t offset; float *z; } s_zbufs[4];
+ static int s_ftrace;            /* frame trace: 0 idle, 2 tracing, 3 done */
+ static int s_zbuf_next;
++#include "nv2a_profile.h"
+ 
+ static float zclear_value(void)
+ {
+@@ -3049,7 +3050,7 @@
+ static int s_xfq_n;
+ static long s_xfq_px;
+ 
+-static void xf_queue_flush(void)
++static void xf_queue_flush_impl(void)
+ {
+     XfCount cnt = {0, 0, 0};
+     int i;
+@@ -3065,6 +3066,13 @@
+     s_gpu.zpass_count += cnt.zpass;
+     s_xfq_n = 0;
+     s_xfq_px = 0;
++}
++
++static void xf_queue_flush(void)
++{
++    uint64_t begin = gpu_profile_begin();
++    xf_queue_flush_impl();
++    gpu_profile_end(1, begin);
+ }
+ 
+ static void xf_queue_push(const XfTri *T)
+@@ -3691,7 +3699,9 @@
+     {
+         uint32_t t0 = s_gpu.tris_drawn;
+         uint64_t p0 = s_gpu.pixels;
++        uint64_t begin = gpu_profile_begin();
+         raster_batch();
++        gpu_profile_end(0, begin);
+         if (s_ftrace == 2) {
+             fprintf(stderr, "[FTRACE] %s prim %u n %u surf %08X %ux%u+%u+%u"
+                     " pitch %u | tex %s %08X %ux%u fmt %02X | blend %u %X/%X"
+@@ -4959,6 +4969,7 @@
+         last_flips = s_gpu.flips;
+         last_ms = now;
+     }
++    gpu_profile_report();
+     flip_hold_report();
+     fprintf(stderr, "[GPU] surface 0x%08X pitch %u clip %ux%u+%u+%u"
+                     " clears %u | %u unhandled methods (%d distinct)\n",

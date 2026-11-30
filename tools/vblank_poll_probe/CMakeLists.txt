@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.25)
+project(vblank_poll_probe LANGUAGES C)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/prepare.py" "${CMAKE_CURRENT_BINARY_DIR}/generated" COMMAND_ERROR_IS_FATAL ANY)
+add_executable(vblank_poll_probe main.c)
+target_include_directories(vblank_poll_probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_compile_definitions(vblank_poll_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(vblank_poll_probe PRIVATE /O2)

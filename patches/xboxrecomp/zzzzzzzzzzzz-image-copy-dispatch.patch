@@ -1,0 +1,45 @@
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -153,6 +153,11 @@
+  * Configure before starting the GPU worker; callback must validate guest memory. */
+ void nv2a_pb_set_semaphore_resolver(uint32_t (*resolver)(void));
+ 
++/* Optional hash-gated non-3D object handler; return nonzero if handled. */
++void nv2a_pb_set_subchannel_handler(int (*handler)(uint32_t, uint32_t, uint32_t));
++/* Finish raster and hardware work before a CPU-visible image transfer. */
++void nv2a_pb_exec_finish(void);
++
+ /* Optional title/XDK software-method handler. Return nonzero only if handled. */
+ void nv2a_pb_set_software_method_handler(int (*handler)(uint32_t));
+ 
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -383,6 +383,8 @@
+ }
+ 
+ /* Where BACK_END_WRITE_SEMAPHORE_RELEASE lands; see nv2a_backend.h. */
++static int (*s_subchannel_handler)(uint32_t, uint32_t, uint32_t);
++void nv2a_pb_set_subchannel_handler(int (*handler)(uint32_t,uint32_t,uint32_t)) { s_subchannel_handler=handler; }
+ static int (*s_software_method_handler)(uint32_t);
+ void nv2a_pb_set_software_method_handler(int (*handler)(uint32_t)) { s_software_method_handler = handler; }
+ static uint32_t s_sem_va;
+@@ -4384,6 +4386,11 @@
+     return 1;
+ }
+ 
++void nv2a_pb_exec_finish(void) {
++    nv2a_pb_exec_flush();
++    if (s_backend_finish) s_backend_finish();
++}
++
+ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+ {
+     if (subch != 0 || !raster_geometry_method(method)) nv2a_pb_exec_flush();
+@@ -4495,6 +4502,7 @@
+         *r = param;
+         return;
+     }
++    if (subch != 0 && s_subchannel_handler && s_subchannel_handler(subch,method,param)) return;
+     if (subch != 0) {                      /* 3D class lives on subchannel 0 */
+         note_unhandled(method, param);
+         return;

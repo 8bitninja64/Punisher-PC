@@ -1,0 +1,161 @@
+--- a/src/video/fb_present.c
++++ b/src/video/fb_present.c
+@@ -62,6 +62,8 @@
+  * The lock also protects the window's copy: two flips can otherwise reuse
+  * the buffer the window is still reading. */
+ static uint32_t     *s_present[2];
++static HANDLE s_frame_ready; /* protected by s_present_lock, including close */
++static unsigned long long s_present_serial;
+ static LONG          s_present_idx = -1;   /* -1 until the first flip */
+ static SRWLOCK       s_present_lock = SRWLOCK_INIT;
+ 
+@@ -75,19 +77,21 @@
+ 
+ /* Draw the video overlay over s_rgb: a newly submitted bank if there is one
+  * (copied, drawn, then handed back to the title), else the last frame. */
+-static void fb_overlay(void)
++static int fb_overlay(void)
+ {
+     uint32_t regs[0x1000 / 4];
+     unsigned bank;
+     bool presented = false;
+-
+-    if (!s_rgb || !nv2a_hook_pvideo_snapshot(regs)) return;
++    int changed = 0;
++
++    if (!s_rgb || !nv2a_hook_pvideo_snapshot(regs)) return 0;
+     if ((regs[NV_PVIDEO_STOP / 4] & 1u) ||
+         (s_pvideo_source &&
+          regs[(NV_PVIDEO_SIZE_IN + s_pvideo_bank * 4) / 4] == UINT32_MAX)) {
++        changed = s_pvideo_source != NULL;
+         free(s_pvideo_source);
+         s_pvideo_source = NULL;
+-        if (regs[NV_PVIDEO_STOP / 4] & 1u) return;
++        if (regs[NV_PVIDEO_STOP / 4] & 1u) return changed;
+     }
+     for (bank = 0; bank < 2; ++bank) {
+         uint64_t physical = (uint64_t)regs[(NV_PVIDEO_BASE + bank * 4) / 4] +
+@@ -122,11 +126,13 @@
+         s_pvideo_bank = bank;
+         memcpy(s_pvideo_regs, regs, sizeof(s_pvideo_regs));
+         presented = true;
++        changed = 1;
+         nv2a_hook_pvideo_consume(bank);
+     }
+     if (!presented && s_pvideo_source)
+         pvideo_scanout(s_pvideo_regs, s_pvideo_source, s_pvideo_bytes, s_rgb,
+                        s_fb_width, s_fb_height, s_pvideo_bank);
++    return changed;
+ }
+ 
+ void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
+@@ -202,10 +208,15 @@
+         }
+     }
+     s_present_idx = next;
++    ++s_present_serial;
++    if (s_frame_ready && !SetEvent(s_frame_ready)) {
++        fprintf(stderr,"[PRESENT ERROR] frame event signal failed (%lu)\n",GetLastError());
++        ExitProcess(96);
++    }
+     ReleaseSRWLockExclusive(&s_present_lock);
+ }
+ 
+-static int fb_copy_presented_frame(uint32_t *dst)
++static int fb_copy_presented_frame(uint32_t *dst, unsigned long long *serial)
+ {
+     int copied = 0;
+ 
+@@ -214,6 +225,7 @@
+         memcpy(dst, s_present[s_present_idx],
+                (size_t)s_fb_width * s_fb_height * 4);
+         copied = 1;
++        *serial = s_present_serial;
+     }
+     ReleaseSRWLockShared(&s_present_lock);
+     return copied;
+@@ -498,6 +510,8 @@
+     BITMAPINFO bi;
+     RECT r;
+     int fb_pinned;
++    int on_change = 0, repaint = 1;
++    unsigned long long displayed_serial = 0;
+ 
+     (void)unused;
+ 
+@@ -565,20 +579,35 @@
+     if (gpu_present_enabled())
+         gpu_present_init(hwnd, s_fb_width, s_fb_height);
+ 
++    {
++        const char *mode = getenv("RECOMP_PRESENT_ON_CHANGE");
++        if (mode && !strcmp(mode,"1") && gpu_present_active() && !fb_pinned) {
++            AcquireSRWLockExclusive(&s_present_lock);
++            s_frame_ready = CreateEventW(NULL,FALSE,FALSE,NULL);
++            on_change = s_frame_ready != NULL;
++            ReleaseSRWLockExclusive(&s_present_lock);
++            if (!on_change) fprintf(stderr,"[PRESENT] event creation failed (%lu); periodic reference retained\n",GetLastError());
++            else fprintf(stderr,"[PRESENT] new-frame notifications enabled; overlay/repaint polling retained\n");
++        }
++    }
+     while (InterlockedCompareExchange(&s_fb_running, 1, 1)) {
+         MSG msg;
+-        int paced = 0;
++        int paced = 0, shown = 0;
++        unsigned long long serial = 0;
+         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
++            if (msg.message == WM_PAINT || msg.message == WM_SIZE || msg.message == WM_DISPLAYCHANGE) repaint = 1;
+             TranslateMessage(&msg);
+             DispatchMessageA(&msg);
+         }
+-        if (s_rgb && fb_copy_presented_frame(s_rgb)) {
++        if (s_rgb && fb_copy_presented_frame(s_rgb, &serial)) {
+             /* A finished frame, published by the flip. Copied into s_rgb so
+              * the dump path and GDI see one consistent image even if the
+              * next flip lands mid-blit. */
+-            if (!fb_pinned)
+-                fb_overlay();
+-            paced = fb_show(hwnd, hdc, &bi);
++            int overlay_changed = !fb_pinned ? fb_overlay() : 0;
++            if (!on_change || serial != displayed_serial || overlay_changed || repaint) {
++                paced = fb_show(hwnd, hdc, &bi); shown = 1;
++                displayed_serial = serial; repaint = 0;
++            }
+         } else if (s_fb_va && s_fb_pitch && s_rgb) {
+             /* No flip yet, or pinned with RECOMP_FB_VA: read guest memory as
+              * before, which is also what a title that never flips needs. */
+@@ -587,7 +616,7 @@
+             fb_convert(src, s_fb_pitch / s_fb_width);
+             if (!fb_pinned)
+                 fb_overlay();
+-            paced = fb_show(hwnd, hdc, &bi);
++            paced = fb_show(hwnd, hdc, &bi); shown = 1; repaint = 0;
+         }
+         {
+             /* One dump a few seconds in, so the title has had time to render
+@@ -627,10 +656,24 @@
+                 t0 = now; f0 = f;
+             }
+         }
+-        if (!paced)
++        if (on_change) {
++            /* New frames wake immediately. The timeout preserves PVIDEO-only
++             * updates; window messages wake independently for input/repaint.
++             * No guest fence, flip or completion timing is changed here. */
++            DWORD count = shown && !paced ? 0 : 1;
++            DWORD result = MsgWaitForMultipleObjectsEx(count,count ? &s_frame_ready : NULL,
++                16,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
++            if (result == WAIT_FAILED) {
++                fprintf(stderr,"[PRESENT ERROR] wait failed (%lu)\n",GetLastError());
++                ExitProcess(96);
++            }
++        } else if (!paced)
+             Sleep(16);                  /* D3D11's Present waited for vsync */
+     }
+ 
++    AcquireSRWLockExclusive(&s_present_lock);
++    if (s_frame_ready) { CloseHandle(s_frame_ready); s_frame_ready = NULL; }
++    ReleaseSRWLockExclusive(&s_present_lock);
+     gpu_present_shutdown();
+     ReleaseDC(hwnd, hdc);
+     DestroyWindow(hwnd);
