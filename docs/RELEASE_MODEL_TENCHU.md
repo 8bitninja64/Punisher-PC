@@ -73,6 +73,45 @@ Each phase is committed only when verified on both platforms.
 
 ## Progress
 
+**Phase C, release packages, 2026-11-30: built and tested on both platforms.** The packages
+hold no game code or data; the first start builds the game from the player's disc.
+
+- **Windows:** `scripts/package_release.py` makes `dist/Punisher-windows-x64.zip` (149 MB).
+  - Contents:
+    - HEAD's project files (`git archive`);
+    - the patched generator;
+    - `punisher_probe.exe` with its receipt and symbols, SDL2 and the GP-JIT DLL;
+    - Python 3.12.10 embeddable with capstone 5.0.7, whose `._pth` is removed so that
+      script folders resolve;
+    - Zig 0.17.0 and `Punisher.cmd`.
+  - Test (`private/test_evidence/package_01`): unzipped to a fresh folder,
+    `Punisher.cmd --iso` with the bundled Python only. It extracted and verified the disc,
+    translated it, compiled with Zig and built the overlay in 642 s. Then it started the game:
+    module loaded, colour on, GP-JIT, D3D11 on the GPU, SDL controllers, overlay; 0 faults.
+- **Linux:** `platform/linux/tools/build_linux_release.sh` builds the runtime in an Ubuntu
+  22.04 container (podman), from HEAD plus the pinned `external/` trees, so no `private/`
+  data is involved. It builds SDL2 2.32.10, vkd3d-shader and DXVK from pinned sources, then
+  the runtime (RUNPATH `$ORIGIN/lib`) and the GP-JIT `.so`.
+  `scripts/package_release_linux.py` makes `dist/Punisher-linux-x64.tar.xz` (77 MB). It
+  includes the container's libraries only: DXVK, vkd3d-shader, SDL2, libepoxy and libcrypto.
+  The runtime needs glibc 2.35, and the script enforces that ceiling.
+  - Test: unpacked to a fresh folder, `Punisher.sh --iso` with the system python3. The full
+    build took 484 s, then the game ran on the bundled DXVK (llvmpipe in WSL) with GP-JIT,
+    colour and the overlay; 0 faults.
+  - Oldest supported Python: in a bare `ubuntu:22.04` container with only `python3`
+    (3.10.12) installed, the package's first-start build ran end to end in 571 s.
+- **Guards:**
+  - both package scripts refuse disc images, XBEs (by name and by the XBEH header), game
+    archives, generated code, `private/` and any game module;
+  - the generator's conformance fixtures (test XBEs) are left out.
+- **Not done:**
+  - the CI workflow and version stamping (phase D);
+  - a trimmed Zig, as Tenchu Z ships;
+  - user data in `%APPDATA%`/XDG: everything stays in the unpacked folder for now, which is
+    like Tenchu Z's portable mode;
+  - an in-game updater;
+  - a test on a real Steam Deck.
+
 **Phase B, first-start compile, 2026-11-30: works on both platforms.**
 - `tools/module_split/compile_module.py` compiles the translated code with Zig 0.17.0's clang,
   in parallel, and links `punisher_game.dll` / `.so`. No Visual Studio, CMake or system

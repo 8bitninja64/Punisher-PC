@@ -33,8 +33,9 @@ DEFAULT_OUT = ROOT / ('build/native/RelWithDebInfo/punisher_game.dll' if WINDOWS
 
 
 def translate():
-    setup.run([setup.PY, 'scripts/apply_framework_patches.py'], log=ROOT / 'private/test_evidence/setup/patches.log')
-    setup.step('framework patches', 'ok')
+    if not setup.PACKAGED:   # a package ships the generator already patched
+        setup.run([setup.PY, 'scripts/apply_framework_patches.py'], log=ROOT / 'private/test_evidence/setup/patches.log')
+        setup.step('framework patches', 'ok')
     if not any(setup.GEN.glob('*.c')):
         setup.run([setup.PY, 'scripts/analyze_xboxrecomp.py', '--generate'],
                   log=ROOT / 'private/test_evidence/setup/generate.log')
@@ -48,7 +49,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--iso', type=Path, default=setup.DEFAULT_ISO)
     ap.add_argument('--out', type=Path, default=DEFAULT_OUT)
-    ap.add_argument('--tools', type=Path, default=ROOT.parent / '_Tools')
+    ap.add_argument('--tools', type=Path, default=ROOT / 'tools' if setup.PACKAGED else ROOT.parent / '_Tools')
     ap.add_argument('--jobs', type=int, default=0, help='parallel compiles (default: all cores)')
     a = ap.parse_args()
     started = time.time()
@@ -76,7 +77,9 @@ def main():
               log=ROOT / 'private/test_evidence/setup/module_build.log')
     receipt = dict(sha256=setup.sha(out), xbe_sha256=setup.EXPECTED_XBE, compiler=f'zig {version}',
                    generator_patches={p.name: setup.sha(p) for p in sorted((ROOT / 'patches/xboxrecomp').glob('*.patch'))},
-                   project_commit=setup.git('rev-parse', 'HEAD'), recorded=time.strftime('%Y-%m-%dT%H:%M:%S'))
+                   project_commit=(json.loads((ROOT / 'PACKAGED.json').read_text())['commit'] if setup.PACKAGED
+                                   else setup.git('rev-parse', 'HEAD')),
+                   recorded=time.strftime('%Y-%m-%dT%H:%M:%S'))
     out.with_name(out.name + '.build.json').write_text(json.dumps(receipt, indent=2) + '\n')
     setup.step('game module', 'built', path=str(out), sha256=receipt['sha256'])
     setup.overlay(iso)

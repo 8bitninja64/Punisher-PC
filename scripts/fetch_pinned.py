@@ -32,6 +32,16 @@ PINS = {
     'zig-linux': (
         'https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz',
         '1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026'),
+    # Release packages (scripts/package_release.py): the bundled Python and capstone.
+    'python-embed-windows': (
+        'https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip',
+        '4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3'),
+    'capstone-wheel-windows': (
+        'https://files.pythonhosted.org/packages/70/39/2138d890a8e827636b9de9924fbc8527fe83e38b6d26605b30ac55e30ebe/capstone-5.0.7-py3-none-win_amd64.whl',
+        '4ab8bcb7da8f221ff45926ca168ca33e76f7237d06fbf3c10780002faa2670e1'),
+    'capstone-wheel-linux': (
+        'https://files.pythonhosted.org/packages/15/3e/3a4f45dd4eda6fc8051f76bf3ed50ead6040d827000371211fbaaf057625/capstone-5.0.7-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl',
+        'b809a9654844ce0d35099121a851ddd2ab2689df1ff6687037babcedcaae6391'),
     'sdl2-windows': (
         'https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10-win32-x64.zip',
         '6cf9706eefd0a4a06dc764007934d428afaf029fabdd408a9e646048c91e18fb'),

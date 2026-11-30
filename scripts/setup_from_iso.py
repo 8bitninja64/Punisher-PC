@@ -47,6 +47,9 @@ EXPECTED_XBE = '890b23438f510c2b716eadc0da98040dcd927059d63a292fbe11a557771b5aa3
 DEFAULT_ISO = ROOT / 'Punisher, The (USA).iso'
 GEN = ROOT / 'private/generated/xboxrecomp'
 LINUX = sys.platform.startswith('linux')
+# A release package (scripts/package_release.py): the generator ships already patched,
+# so there is no git, no dependency clone and no patch step.
+PACKAGED = (ROOT / 'PACKAGED.json').is_file()
 EXE = ROOT / ('build/linux/punisher_linux' if LINUX else 'build/native/RelWithDebInfo/punisher_probe.exe')
 OVERLAY = ROOT / 'private/uncensor_assets/overlay'
 # Dependencies the build reads; the other dependencies.json entries are research references.
@@ -148,6 +151,11 @@ def check_iso(iso):
 
 
 def fetch_deps():
+    if PACKAGED:
+        if not (ROOT / 'external/xboxrecomp/tools/recomp').is_dir():
+            raise SystemExit('The package is incomplete (external/xboxrecomp); extract the release again')
+        step('dependency xboxrecomp', 'packaged')
+        return
     pins = json.loads((ROOT / 'dependencies.json').read_text())
     for name, spec in BUILD_DEPS.items():
         pin, path = pins[name], ROOT / spec['path']

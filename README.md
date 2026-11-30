@@ -9,6 +9,30 @@ XboxRecomp supplies the native runtime; the project D3D11 renderer reuses verifi
 
 The engine uses a variable timestep, so frame rates above 60 are timed correctly. Full mission/campaign play is not yet verified by a person. See [progress](docs/PROGRESS.md), [build instructions](docs/BUILD_INSTRUCTIONS.md) and [test matrix](docs/TEST_MATRIX.md).
 
+## Playing from a release package
+
+The release packages contain no game code or data. The first start builds the game from your
+own disc image and takes about 10 minutes, once.
+
+- **Windows:** unzip `Punisher-windows-x64.zip` anywhere you can write to, then run
+  `Punisher.cmd`. Pick your `Punisher, The (USA).iso` when asked, or pass
+  `--iso "PATH"`. No Python, Visual Studio or other tools are needed: the package
+  carries Python 3.12 with capstone and the Zig compiler. You need Windows 10/11 64-bit with
+  a Direct3D 11 GPU.
+- **Linux and Steam Deck:** run `tar xf Punisher-linux-x64.tar.xz`, then
+  `Punisher/Punisher.sh`. Pick the disc in the file chooser (zenity or kdialog), or pass
+  `--iso PATH`. It needs `python3` (3.10 or newer), which desktop distributions and SteamOS
+  include, plus glibc 2.35 or newer and a Vulkan driver. The package carries DXVK, vkd3d-shader,
+  SDL2, capstone and Zig.
+
+The game, its saves and the built module stay inside the unpacked folder.
+
+Making the packages: on Windows, run `python scripts/package_release.py` after building
+the runtime. For Linux, build the runtime in an Ubuntu 22.04 container
+(`platform/linux/tools/build_linux_release.sh`, see its header), then run
+`python3 scripts/package_release_linux.py --build DIR`. Both scripts refuse to package
+anything derived from the game.
+
 ## Build it from your disc
 
 You need your own copy of the game: the USA Xbox disc image, `Punisher, The (USA).iso`. The repository holds no game data. One command builds everything from the disc. It is safe to re-run; finished steps are skipped.

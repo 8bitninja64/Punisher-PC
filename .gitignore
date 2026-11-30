@@ -9,3 +9,6 @@
 __pycache__/
 *.pyc
 *.log
+
+# Release packages (scripts/package_release.py)
+/dist/

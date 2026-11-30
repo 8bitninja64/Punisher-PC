@@ -24,16 +24,18 @@ DEFAULT_ISO = ROOT / 'Punisher, The (USA).iso'
 def _choose_file():
     title = 'Choose your The Punisher (USA) Xbox disc image (.iso)'
     if sys.platform == 'win32':
+        # The Windows file dialog through PowerShell: the bundled Python has no tkinter.
+        script = ('Add-Type -AssemblyName System.Windows.Forms;'
+                  '$d = New-Object System.Windows.Forms.OpenFileDialog;'
+                  f"$d.Title = '{title}';"
+                  "$d.Filter = 'Disc image (*.iso)|*.iso|All files (*.*)|*.*';"
+                  "if ($d.ShowDialog() -eq 'OK') { $d.FileName }")
         try:
-            import tkinter
-            from tkinter import filedialog
-            root = tkinter.Tk()
-            root.withdraw()
-            path = filedialog.askopenfilename(title=title, filetypes=[('Disc image', '*.iso'), ('All files', '*.*')])
-            root.destroy()
-            return Path(path) if path else None
-        except Exception:
+            r = subprocess.run(['powershell.exe', '-NoProfile', '-STA', '-Command', script],
+                               capture_output=True, text=True, timeout=3600)
+        except (OSError, subprocess.TimeoutExpired):
             return None
+        return Path(r.stdout.strip()) if r.stdout.strip() else None
     if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
         return None
     for cmd in (['zenity', '--file-selection', f'--title={title}', '--file-filter=*.iso'],

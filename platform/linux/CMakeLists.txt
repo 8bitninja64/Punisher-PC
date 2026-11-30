@@ -18,9 +18,6 @@ set(CMAKE_CXX_STANDARD 17)
 get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(SDK "${ROOT}/external/xboxrecomp")
 set(GEN "${ROOT}/private/generated/xboxrecomp")
-if(NOT EXISTS "${GEN}/recomp_types.h")
-  message(FATAL_ERROR "Generate the recompiled code first (scripts/setup_from_iso.py)")
-endif()
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 # PUNISHER_GAME_MODULE: the translated code is a separate shared library,
@@ -33,6 +30,16 @@ if(PUNISHER_GAME_MODULE)
   set(RUNTIME_TYPES "${CMAKE_CURRENT_SOURCE_DIR}/../../external/xboxrecomp/templates/runtime")
 else()
   set(RUNTIME_TYPES "${GEN}")
+endif()
+# Without the generated code (no disc: a release or CI build) only the runtime is built;
+# the player's first start compiles the module (scripts/make_module.py).
+if(EXISTS "${GEN}/recomp_types.h")
+  set(PUNISHER_HAVE_GAME_CODE ON)
+elseif(PUNISHER_GAME_MODULE)
+  set(PUNISHER_HAVE_GAME_CODE OFF)
+  message(STATUS "No generated game code: building the runtime only")
+else()
+  message(FATAL_ERROR "Generate the recompiled code first (scripts/setup_from_iso.py)")
 endif()
 
 # Project headers the locally patched framework includes, plus the Linux-only
@@ -47,7 +54,9 @@ list(FILTER GAME_CODE EXCLUDE REGEX "recomp_stubs_unresolved\\.c$")
 if(PUNISHER_GAME_MODULE)
   # Its own directory: the module owns the registers and is never built with
   # RECOMP_REGS_IN_MODULE.
-  add_subdirectory(module "${CMAKE_BINARY_DIR}/module")
+  if(PUNISHER_HAVE_GAME_CODE)
+    add_subdirectory(module "${CMAKE_BINARY_DIR}/module")
+  endif()
   set(RUNTIME_GAME_CODE "${ROOT}/src/module/module_host.c" "${CMAKE_BINARY_DIR}/module/runtime_glue.c")
 else()
   set(RUNTIME_GAME_CODE "${ROOT}/private/native_probe/strict_stubs.c" ${GAME_CODE})
@@ -317,5 +326,7 @@ if(PUNISHER_GAME_MODULE)
     DEPENDS "${ROOT}/tools/module_split/gen_runtime_glue.py" ${RUNTIME_SCAN}
             "${ROOT}/src/patches/shared_hooks.inc" "${ROOT}/src/patches/fixup_throttle.inc"
     VERBATIM)
-  add_dependencies(punisher_linux punisher_game)
+  if(PUNISHER_HAVE_GAME_CODE)
+    add_dependencies(punisher_linux punisher_game)
+  endif()
 endif()

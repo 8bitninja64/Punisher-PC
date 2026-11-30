@@ -56,7 +56,11 @@ def audio_environment(legacy):
     return {'PUNISHER_GP_DSP': '1'}, 'xemu-c'
 
 
-DXVK_D3D11 = ROOT / 'build/linux-deps/dxvk/lib/libdxvk_d3d11.so.0'
+# DXVK-native: built by setup_dxvk_deps.sh in a source checkout, shipped in build/linux/lib
+# (the runtime's RUNPATH) in a release package.
+DXVK_D3D11 = next((p for p in (ROOT / 'build/linux/lib/libdxvk_d3d11.so.0',
+                               ROOT / 'build/linux-deps/dxvk/lib/libdxvk_d3d11.so.0') if p.is_file()),
+                  ROOT / 'build/linux-deps/dxvk/lib/libdxvk_d3d11.so.0')
 
 
 def renderer_defaults(args, profile):
