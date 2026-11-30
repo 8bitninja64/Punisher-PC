@@ -21,6 +21,19 @@ set(GEN "${ROOT}/private/generated/xboxrecomp")
 if(NOT EXISTS "${GEN}/recomp_types.h")
   message(FATAL_ERROR "Generate the recompiled code first (scripts/setup_from_iso.py)")
 endif()
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+# PUNISHER_GAME_MODULE: the translated code is a separate shared library,
+# punisher_game.so, loaded by punisher_linux at start (src/module/module_abi.h,
+# docs/RELEASE_MODEL_TENCHU.md). The runtime then contains no game code and is
+# built against the framework's template header, with the guest registers in
+# the module (RECOMP_REGS_IN_MODULE). Off: one executable, as before.
+option(PUNISHER_GAME_MODULE "Build the translated code as punisher_game.so" OFF)
+if(PUNISHER_GAME_MODULE)
+  set(RUNTIME_TYPES "${CMAKE_CURRENT_SOURCE_DIR}/../../external/xboxrecomp/templates/runtime")
+else()
+  set(RUNTIME_TYPES "${GEN}")
+endif()
 
 # Project headers the locally patched framework includes, plus the Linux-only
 # <windows.h> shim that forwards to the framework's POSIX layer.
@@ -29,12 +42,21 @@ include_directories(BEFORE
   "${SDK}/src"
   "${ROOT}/src/runtime"
   "${ROOT}/src/pfb_service")
-add_subdirectory("${SDK}" "${CMAKE_BINARY_DIR}/xboxrecomp")
-target_sources(xbox_kernel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpu_interrupts_posix.c")
-target_include_directories(xbox_kernel PRIVATE "${GEN}")
-
 file(GLOB GAME_CODE CONFIGURE_DEPENDS "${GEN}/*.c")
 list(FILTER GAME_CODE EXCLUDE REGEX "recomp_stubs_unresolved\\.c$")
+if(PUNISHER_GAME_MODULE)
+  # Its own directory, added before RECOMP_REGS_IN_MODULE is defined: directory
+  # definitions reach every target of a directory, and the module owns the registers.
+  add_subdirectory(module "${CMAKE_BINARY_DIR}/module")
+  add_compile_definitions(RECOMP_REGS_IN_MODULE)
+  set(RUNTIME_GAME_CODE "${ROOT}/src/module/module_host.c" "${CMAKE_BINARY_DIR}/module/runtime_glue.c")
+else()
+  set(RUNTIME_GAME_CODE "${ROOT}/private/native_probe/strict_stubs.c" ${GAME_CODE})
+endif()
+
+add_subdirectory("${SDK}" "${CMAKE_BINARY_DIR}/xboxrecomp")
+target_sources(xbox_kernel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpu_interrupts_posix.c")
+target_include_directories(xbox_kernel PRIVATE "${RUNTIME_TYPES}")
 find_package(OpenSSL REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(EPOXY REQUIRED IMPORTED_TARGET epoxy)
@@ -43,7 +65,6 @@ add_executable(punisher_linux
   linux_support.c
   gl_renderer.cpp
   backend_recorder.cpp
-  "${ROOT}/private/native_probe/strict_stubs.c"
   probe_graphics_posix.c
   "${ROOT}/src/probe_gpu_callbacks.c"
   diagnostics_posix.c
@@ -54,8 +75,8 @@ add_executable(punisher_linux
   "${ROOT}/src/patches/cheats/cheats.c"
   "${ROOT}/src/patches/frame_sync/frame_sync.c"
   "${ROOT}/src/patches/uncensored/asset_overlay.c"
-  ${GAME_CODE})
-target_include_directories(punisher_linux PRIVATE "${GEN}" "${SDK}/include" "${ROOT}/src")
+  ${RUNTIME_GAME_CODE})
+target_include_directories(punisher_linux PRIVATE "${RUNTIME_TYPES}" "${SDK}/include" "${ROOT}/src" "${ROOT}/src/module")
 # Host pieces shared with the renderer: PFB capture, fault handler registry.
 add_library(punisher_renderer_support STATIC renderer_support_linux.c)
 target_include_directories(punisher_renderer_support PRIVATE "${ROOT}/src" "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -270,4 +291,25 @@ if(PUNISHER_DXVK AND EXISTS "${PUNISHER_DXVK_DIR}/dxvk/include/dxvk/d3d11.h")
   endforeach()
 else()
   message(STATUS "D3D11 renderer on DXVK: not built (run platform/linux/tools/setup_dxvk_deps.sh)")
+endif()
+
+# ---- Game module: the runtime's glue, from its own sources (no game data).
+if(PUNISHER_GAME_MODULE)
+  get_target_property(RUNTIME_SOURCES punisher_linux SOURCES)
+  set(RUNTIME_SCAN "")
+  foreach(source IN LISTS RUNTIME_SOURCES)
+    if(source MATCHES "\\.(c|cpp)$" AND NOT source MATCHES "runtime_glue\\.c$")
+      if(NOT IS_ABSOLUTE "${source}")
+        set(source "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
+      endif()
+      list(APPEND RUNTIME_SCAN "${source}")
+    endif()
+  endforeach()
+  add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/module/runtime_glue.c"
+    COMMAND "${Python3_EXECUTABLE}" "${ROOT}/tools/module_split/gen_runtime_glue.py"
+            --out "${CMAKE_BINARY_DIR}/module/runtime_glue.c" ${RUNTIME_SCAN}
+    DEPENDS "${ROOT}/tools/module_split/gen_runtime_glue.py" ${RUNTIME_SCAN}
+            "${ROOT}/src/patches/shared_hooks.inc" "${ROOT}/src/patches/fixup_throttle.inc"
+    VERBATIM)
+  add_dependencies(punisher_linux punisher_game)
 endif()

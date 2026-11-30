@@ -70,3 +70,38 @@ D. **CI workflow file** (written, not pushed: there is no remote, and publishing
    user's OK), version stamping, and later the F1 > Update.
 
 Each phase is committed only when verified on both platforms.
+
+## Progress
+
+**Phase A on Linux, 2026-11-30: works, opt-in.** Set `-DPUNISHER_GAME_MODULE=ON` in the
+Linux build.
+- **What builds:** `punisher_game.so`, the translated code plus `src/module/module_main.c` and
+  the generated `module_glue.c`, and a runtime with no game code (`punisher_linux`, 16 MB
+  instead of 100 MB). The runtime holds only the hand-written hooks and small forwarders
+  (`src/module/module_host.c` and the generated `runtime_glue.c`).
+- **Framework patch `module-registers`:**
+  - the guest registers move to `recomp_regs_defs.inc`;
+  - the runtime-side declarations become per-thread accessors under
+    `RECOMP_REGS_IN_MODULE` (`recomp_module_regs.h`);
+  - without that define nothing changes.
+- **Binding:**
+  - the module names the 9 host functions it needs, and the runtime binds them by name or
+    stops;
+  - runtime calls into translated code resolve by guest address, or by name for `_gen`
+    bodies;
+  - the module carries the SHA-256 of the XBE it came from.
+- **Checks:**
+  - 200 s scripted Linux session through the module into Crackhouse gameplay
+    (`private/test_evidence/module_split_01`): 0 faults, GP-JIT audio, 2.4 M draws, the same
+    scene and score as the single-executable run;
+  - single-executable builds unchanged: Windows ctest 107/107, Linux 38/38.
+- **Tools:**
+  - `tools/module_split/boundary.py` lists the actual crossing symbols from the objects;
+  - `gen_module_glue.py` and `gen_runtime_glue.py` write the glue.
+
+**Next:**
+- The Windows module (`punisher_game.dll`). The top-level `CMakeLists.txt` carries the
+  user's uncommitted edits and is protected, so the Windows module build needs the user's
+  OK to touch that file, or its own CMake entry point.
+- Then the AB/BA frame-time gate on Windows (Linux has only lavapipe in WSL).
+- Then phase B (first-start compile).

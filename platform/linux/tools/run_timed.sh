@@ -32,7 +32,7 @@ elif [ "$mode" = gl ]; then
   if [ -e /dev/dxg ]; then export GALLIUM_DRIVER=${GALLIUM_DRIVER:-d3d12} MESA_D3D12_DEFAULT_ADAPTER_NAME=${MESA_D3D12_DEFAULT_ADAPTER_NAME:-NVIDIA}; fi
 fi
 start=$(date +%s.%N)
-./build/linux/punisher_linux > "$out/game.log" 2>&1 &
+"${PUNISHER_LINUX_BIN:-./build/linux/punisher_linux}" > "$out/game.log" 2>&1 &
 pid=$!
 elapsed() { echo "$(date +%s.%N) - $start" | bc; }
 wait_until() { while (( $(echo "$(elapsed) < $1" | bc) )); do sleep 0.2; kill -0 $pid 2>/dev/null || return 1; done; }
