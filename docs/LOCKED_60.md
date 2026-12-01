@@ -125,6 +125,31 @@ p95 is still 17-20 ms in every mission, so the frame time is not locked yet.
 
 The means are all under 16.7 ms now; p95 is still about 16.4-17.6 ms.
 
+## Batched command runs (79z pb-runs, gate pbr_ab_01)
+
+A packet-shape count over The Chop Shop (`private/test_evidence/pbr_01/packet_shape_chop_shop.txt`) showed most command words
+come in a few kinds of long run: index pairs (153M words), the matrix registers 0x0480-0x06BF (about 250M, of which the
+composite matrix at 0x0680, 54M, was outside `register_span`), vertex-program uploads (55M), zero NOP padding (51M, in runs of
+about 144), array formats (38M) and constants (27M). Each word went through all of `nv2a_pb_exec_method`'s checks.
+
+`nv2a_pb_exec_run` (`PUNISHER_PB_RUNS=1`) takes a whole run: the first word takes the full path (initialisation, merge and
+transform-queue flushes, draw-merge bookkeeping), and the rest get only the register store and the method's own action, which
+is exactly what the full path gives them once nothing is pending. Zero NOPs are batched only after a zero NOP that reached the
+software-method handler. Trace and verbose modes keep the word-by-word path. `PUNISHER_PB_RUNS_VERIFY=1` runs every batch both
+ways from the same state and stops on any difference: 0 in missions 1, 2, 4 and 8 (110M runs, 1.3G words).
+
+Gate pbr_ab_01 (declared before running, 32 runs) PASSED:
+
+| Mission | Mean before | Mean after | Ratio | p95 before | p95 after |
+|---|---|---|---|---|---|
+| Chop Shop | 11.68 ms | 11.29 ms | 0.966 | 15.6 ms | 14.5 ms |
+| Lucky's Bar | 12.97 | 12.08 | 0.932 | 17.1 | 15.4 |
+| Funeral Home | 13.92 | 12.99 | 0.933 | 17.6 | 16.2 |
+| Grand Nixon | 13.09 | 11.41 | 0.872 | 18.0 | 15.3 |
+
+Median 0.932, p95 median 0.908, every run 900 frames and 0 faults. Default on both platforms; `--word-dispatch` is the rollback.
+`nv2a_pb_exec_method`'s self time on the decode thread fell from 12.9% to 4.6%. **Every mission's p95 is now under 16.7 ms.**
+
 ## Next steps, in order
 
 1. ~~Fix the worker's deadlock~~ and ~~gate it~~ (done, above).
@@ -134,8 +159,9 @@ The means are all under 16.7 ms now; p95 is still about 16.4-17.6 ms.
    Then the shared form and a program vertex cache (78z): hits hand their cached vertices to
    the render worker by reference. Gate fvc_ab_02 PASSED (median 0.927, every mission faster,
    p95 0.927); now the default.
-3. **Method dispatch** is now the largest decode cost (about 25%: `nv2a_pb_exec_method`,
-   `pb_consume_inner`, `nv2a_pb_scan`; profile `fvp1_04` with the cache on).
+3. ~~Method dispatch~~: batched command runs (79z, above). Gate pbr_ab_01 PASSED; now the default.
+   Left: the per-header walk loop (`nv2a_pb_scan`, about 5%) and the ack pass's clock reads
+   (`xbox_VblankAckHeld` per register entry, about 3%; a once-per-pass version is drafted).
 4. **GPU-side skinning** (about 7% of the decode thread on cache hits). The CPU still needs
    w for the exact rejection check, so this needs a new idea, not just moving the code.
 5. **Fewer worker sync waits.** Grand Nixon has about 280k `unstable` waits per run.

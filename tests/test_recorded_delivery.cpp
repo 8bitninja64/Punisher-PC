@@ -27,6 +27,7 @@ volatile uint32_t* xbox_Nv2aRegPtr(uint32_t at){return at==0x800044?&get_registe
 void nv2a_pb_exec_method(uint32_t s,uint32_t m,uint32_t v){reference.push_back({s,m,v});mutate(m,v);}
 int nv2a_pb_exec_constant_word(uint32_t,uint32_t){return 0;}
 unsigned nv2a_pb_exec_register_span(unsigned s,unsigned m,const uint32_t *p,unsigned n){(void)s;(void)m;(void)p;(void)n;return 0;}
+unsigned nv2a_pb_exec_run(unsigned s,unsigned m,int ni,const uint32_t *p,unsigned n){(void)s;(void)m;(void)ni;(void)p;(void)n;return 0;}
 void nv2a_pb_exec_submit(){}
 void nv2a_pb_exec_report(){}
 void xbox_Nv2aAckBusyBits(){}

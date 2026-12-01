@@ -1,0 +1,330 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -5505,6 +5505,16 @@
+     if (s_backend_finish) s_backend_finish();
+ }
+ 
++static void array_format(unsigned i, uint32_t param)
++{
++    VertexAttr *a = &s_gpu.attr[i];
++    a->type   =  param        & 0x0F;
++    a->size   = (param >> 4)  & 0x0F;
++    if (a->size == 7)                   /* SIZE_3W */
++        a->size = 3;
++    a->stride = (param >> 8)  & 0xFF;
++}
++
+ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+ {
+     if (s_mg_draws && (subch != 0 || !merge_safe_method(method))) merge_flush();
+@@ -6052,12 +6062,7 @@
+                 dma_resolve(param);
+         } else if (method >= NV097_SET_VERTEX_DATA_ARRAY_FORMAT
+                 && method < NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4) {
+-            VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4];
+-            a->type   =  param        & 0x0F;
+-            a->size   = (param >> 4)  & 0x0F;
+-            if (a->size == 7)                   /* SIZE_3W */
+-                a->size = 3;
+-            a->stride = (param >> 8)  & 0xFF;
++            array_format((method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4, param);
+         } else if (!imm_vertex_method(method, param)) {
+             note_unhandled(method, param);
+         }
+@@ -6217,8 +6222,10 @@
+     fflush(stderr);
+ }
+ 
++static void runs_report(void);
+ void nv2a_pb_exec_report(void)
+ {
++    runs_report();
+     if(raw_audit)fprintf(stderr,"[RAW PROGRAM] batches=%llu vertices=%llu\n",raw_batches,raw_vertices);
+     nv2a_pb_exec_flush();
+     peek_addresses();
+@@ -6382,3 +6389,195 @@
+     }
+     return count;
+ }
++
++/* note_unhandled for k identical words at once. */
++static void note_unhandled_n(uint32_t method, uint32_t param, unsigned k)
++{
++    uint16_t *slot = &s_unhandled_slot[(method & 0x1FFC) / 4];
++
++    if (!k) return;
++    if (!*slot) { note_unhandled(method, param); --k; }
++    s_gpu.unhandled_total += k;
++    if (*slot) {
++        s_unhandled[*slot - 1].count += k;
++        s_unhandled[*slot - 1].last_param = param;
++    }
++}
++
++enum { RUN_IDX = 1, RUN_NOP, RUN_COMPOSITE, RUN_PROGRAM, RUN_CONSTANT, RUN_FORMAT };
++
++/* Words 1..n-1 of a run, batched. */
++static void run_rest(int kind, unsigned method, const uint32_t *w, unsigned n)
++{
++    unsigned i, dirty = fixed_state_cache_enabled && method < 0x1700;
++
++    switch (kind) {
++    case RUN_IDX:
++        for (i = 1; i < n; ++i)
++            if (s_gpu.prim && s_gpu.idx_count + 2 <= NV_MAX_INDICES) {
++                s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(w[i] & 0xFFFF);
++                s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(w[i] >> 16);
++            }
++        s_reg[method / 4] = w[n - 1];
++        return;
++    case RUN_NOP:
++        if (!nv2a_pb_exec_flip_pacing()) note_unhandled_n(method, 0, n - 1);
++        return;
++    }
++    for (i = 1; i < n; ++i) {
++        uint32_t m = method + i * 4, p = w[i];
++        s_reg[m / 4] = p;
++        if (dirty) fixed_state_dirty = 1;
++        switch (kind) {
++        case RUN_COMPOSITE:
++            memcpy(&s_gpu.composite[(m - 0x0680) / 4], &p, 4);
++            s_gpu.composite_set = 1;
++            break;
++        case RUN_PROGRAM: nv2a_vsh_program_word(p); break;
++        case RUN_CONSTANT: nv2a_vsh_constant_word(p); break;
++        default: array_format((m - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4, p); break;
++        }
++    }
++}
++
++/* PUNISHER_PB_RUNS_VERIFY=1: after the shared first word, run the rest both
++ * ways from the same state -- batched, then word by word through the full
++ * path -- and stop on any difference in what either can touch: the method's
++ * registers, the indices, the composite matrix, the array formats, the vertex
++ * shader upload state, the unhandled counts and the pending-work markers. The
++ * word-by-word result is the one kept. */
++static int s_runs_verify = -1;
++static unsigned long long s_runs, s_run_words, s_runs_checked;
++extern size_t nv2a_vsh_upload_state(void *out);
++extern void nv2a_vsh_upload_restore(const void *in);
++
++typedef struct {
++    uint32_t reg[2048];
++    uint32_t idx_count, composite_set, marks[4], unh_total, unh_count, unh_last;
++    float composite[16];
++    VertexAttr attr[NV_VERTEX_ATTRS];
++} RunState;
++
++static void run_capture(RunState *r, int kind, unsigned method, int noninc, unsigned n, void *vsh)
++{
++    unsigned i, regs = noninc ? 1 : n;
++    uint16_t slot = s_unhandled_slot[(method & 0x1FFC) / 4];
++
++    memset(r, 0, sizeof *r);
++    for (i = 0; i < regs; ++i) r->reg[i] = s_reg[method / 4 + i];
++    r->idx_count = s_gpu.idx_count;
++    r->composite_set = s_gpu.composite_set;
++    r->marks[0] = (uint32_t)fixed_state_dirty; r->marks[1] = s_mg_draws;
++    r->marks[2] = (uint32_t)s_xfq_n; r->marks[3] = (uint32_t)s_sd_touched;
++    r->unh_total = s_gpu.unhandled_total;
++    if (slot) { r->unh_count = s_unhandled[slot - 1].count; r->unh_last = s_unhandled[slot - 1].last_param; }
++    memcpy(r->composite, s_gpu.composite, sizeof r->composite);
++    memcpy(r->attr, s_gpu.attr, sizeof r->attr);
++    if (vsh && (kind == RUN_PROGRAM || kind == RUN_CONSTANT)) nv2a_vsh_upload_state(vsh);
++}
++
++/* A run of n parameter words of one packet (PUNISHER_PB_RUNS=1). The first word
++ * takes the full path -- initialisation, the merge and transform-queue flushes,
++ * the draw-merge bookkeeping -- and leaves nothing pending. The rest then have
++ * exactly the effect the full path would give each: for these methods that is
++ * the register store plus the method's own action, since the first word has
++ * already done every flush and none of these words queues a draw. Returns the
++ * words consumed; 0 means "not a run this handles", and the caller goes on word
++ * by word. Trace and verbose modes keep the word-by-word path. */
++unsigned nv2a_pb_exec_run(unsigned subch, unsigned method, int noninc, const uint32_t *w, unsigned n)
++{
++    unsigned i, end = 0;
++    int kind;
++
++    if (subch || !w || n < 2 || (method & 3) || s_ftrace || gpu_verbose())
++        return 0;
++    if (noninc) {
++        if (method == NV097_ARRAY_ELEMENT16) kind = RUN_IDX;
++        else if (method == NV097_NO_OPERATION) kind = RUN_NOP;
++        else return 0;
++    } else {
++        if (method >= 0x0680 && method < 0x06C0) kind = RUN_COMPOSITE, end = 0x06C0;
++        else if (method >= 0x0B00 && method < 0x0B80) kind = RUN_PROGRAM, end = 0x0B80;
++        else if (method >= 0x0B80 && method < 0x0C00) kind = RUN_CONSTANT, end = 0x0C00;
++        else if (method >= NV097_SET_VERTEX_DATA_ARRAY_FORMAT &&
++                 method < NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4)
++            kind = RUN_FORMAT, end = NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4;
++        else return 0;
++        if (n > (end - method) / 4) n = (end - method) / 4;
++        if (n < 2) return 0;
++    }
++    /* The first word, as the walk would give it. */
++    if (kind == RUN_CONSTANT) {
++        if (!nv2a_pb_exec_constant_word(method, w[0])) return 0;  /* short path off */
++    } else
++        nv2a_pb_exec_method(0, method, w[0]);
++    if (kind == RUN_NOP) {
++        /* Padding. A zero NOP is no trap on the console. Only zeros that
++         * follow a zero that took the full path are batched: that one already
++         * reached the software-method handler's ordering point, and nothing
++         * has been queued since. */
++        if (w[0]) return 1;
++        for (i = 1; i < n && !w[i]; ++i) {}
++        n = i;
++        if (n < 2) return 1;
++    }
++    s_runs++; s_run_words += n - 1;
++    if (s_runs_verify < 0) {
++        const char *e = getenv("PUNISHER_PB_RUNS_VERIFY");
++        s_runs_verify = e && !strcmp(e, "1");
++    }
++    if (!s_runs_verify) {
++        run_rest(kind, method, w, n);
++        return n;
++    }
++    {
++        static RunState before, batched, wordwise;
++        static void *vsh0, *vsh1, *vsh2;
++        static uint32_t idx_b[NV_MAX_INDICES];
++        size_t vs = nv2a_vsh_upload_state(NULL);
++        uint32_t c0 = s_gpu.idx_count, nb;
++        const char *what = NULL;
++
++        if (!vsh0) { vsh0 = malloc(vs); vsh1 = malloc(vs); vsh2 = malloc(vs); }
++        run_capture(&before, kind, method, noninc, n, vsh0);
++        run_rest(kind, method, w, n);
++        run_capture(&batched, kind, method, noninc, n, vsh1);
++        nb = s_gpu.idx_count > c0 ? s_gpu.idx_count - c0 : 0;
++        if (nb) memcpy(idx_b, &s_gpu.idx[c0], nb * sizeof idx_b[0]);
++        /* Undo, then the full path. */
++        for (i = 0; i < (noninc ? 1u : n); ++i) s_reg[method / 4 + i] = before.reg[i];
++        s_gpu.idx_count = before.idx_count;
++        s_gpu.composite_set = before.composite_set;
++        fixed_state_dirty = (int)before.marks[0];
++        s_gpu.unhandled_total = before.unh_total;
++        {
++            uint16_t slot = s_unhandled_slot[(method & 0x1FFC) / 4];
++            if (slot) { s_unhandled[slot - 1].count = before.unh_count; s_unhandled[slot - 1].last_param = before.unh_last; }
++        }
++        memcpy(s_gpu.composite, before.composite, sizeof before.composite);
++        memcpy(s_gpu.attr, before.attr, sizeof before.attr);
++        if (kind == RUN_PROGRAM || kind == RUN_CONSTANT) nv2a_vsh_upload_restore(vsh0);
++        for (i = 1; i < n; ++i) {
++            uint32_t m = noninc ? method : method + i * 4;
++            if (kind == RUN_CONSTANT && nv2a_pb_exec_constant_word(m, w[i])) continue;
++            nv2a_pb_exec_method(0, m, w[i]);
++        }
++        run_capture(&wordwise, kind, method, noninc, n, vsh2);
++        if (memcmp(&batched, &wordwise, sizeof batched)) what = "registers/state";
++        else if (nb && memcmp(idx_b, &s_gpu.idx[c0], nb * sizeof idx_b[0])) what = "indices";
++        else if ((kind == RUN_PROGRAM || kind == RUN_CONSTANT) && memcmp(vsh1, vsh2, vs)) what = "vertex shader upload";
++        if (what) {
++            fprintf(stderr, "[STOP] pb runs verify: %s differ (method 0x%04X %s, %u words)\n",
++                    what, method, noninc ? "noninc" : "inc", n);
++            exit(96);
++        }
++        s_runs_checked++;
++    }
++    return n;
++}
++
++static void runs_report(void)
++{
++    if (s_runs)
++        fprintf(stderr, "[PB RUNS] runs=%llu batched_words=%llu verified=%llu\n", s_runs, s_run_words, s_runs_checked);
++}
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -1,6 +1,6 @@
+ #include <windows.h>
+ extern void punisher_pfb_service_scope(int);
+-static int register_span_enabled=-1,register_span_audit=-1;
++static int register_span_enabled=-1,register_span_audit=-1,pb_runs_enabled;
+ static unsigned long long register_span_packets,register_span_words;
+ /*
+  * Read-only survey of the pushbuffer a title submits.
+@@ -568,6 +568,8 @@
+     if(register_span_enabled<0) {
+         const char *option=getenv("PUNISHER_REGISTER_SPANS");
+         register_span_enabled=option && !strcmp(option,"1");
++        option=getenv("PUNISHER_PB_RUNS");
++        pb_runs_enabled=option && !strcmp(option,"1");
+         option=getenv("PUNISHER_REGISTER_SPAN_AUDIT");
+         register_span_audit=option && !strcmp(option,"1");
+     }
+@@ -596,6 +598,25 @@
+                     s_get=(s_get+done*4)&PB_PHYS_MASK;s_pend_i+=done;
+                     s_pend_left-=done;*words+=done;continue;
+                 }
++            }
++        }
++
++        /* Opt-in (PUNISHER_PB_RUNS=1): index, NOP, matrix, program, constant and
++         * array-format runs in one call (nv2a_pb_exec_run). Same bounds as the
++         * register spans above. */
++        if(pb_runs_enabled && s_exec_enabled && s_pend_subch==0 && s_split<=0 && s_pend_left>1) {
++            uint32_t available=(PB_RAM_BYTES-s_get)/4;
++            if(put>=s_get && (put-s_get)/4<available)available=(put-s_get)/4;
++            if(s_pend_left<available)available=s_pend_left;
++            if(available>1) {
++                extern unsigned nv2a_pb_exec_run(unsigned,unsigned,int,const uint32_t*,unsigned);
++                uint32_t method=s_pend_noninc?s_pend_method:s_pend_method+s_pend_i*4;
++                unsigned done=nv2a_pb_exec_run(0,method,s_pend_noninc,(const uint32_t*)(mem+(0x80000000u|s_get)),available);
++                if(done) {
++                    if(s_scan_enabled)for(unsigned i=0;i<done;++i)note(0,s_pend_noninc?method:method+i*4);
++                    s_get=(s_get+done*4)&PB_PHYS_MASK;s_pend_i+=done;
++                    s_pend_left-=done;*words+=done;continue;
++                }
+             }
+         }
+ 
+--- a/src/kernel/nv2a_vsh_interp.c
++++ b/src/kernel/nv2a_vsh_interp.c
+@@ -44,6 +44,32 @@
+  * copy below knows when to decode again. */
+ static uint32_t s_program_revision;
+ 
++/* The upload state as one block, for the pushbuffer-run verifier
++ * (nv2a_pb_exec_run): returns its size and copies it out when out is set. */
++size_t nv2a_vsh_upload_state(void *out)
++{
++    size_t a = sizeof s_program, b = sizeof s_const;
++    uint32_t v[7];
++    if (out) {
++        v[0] = s_load_slot; v[1] = s_load_word; v[2] = s_start_slot; v[3] = s_const_load;
++        v[4] = s_const_word; v[5] = s_cxt_write; v[6] = s_program_revision;
++        memcpy(out, s_program, a);
++        memcpy((char *)out + a, s_const, b);
++        memcpy((char *)out + a + b, v, sizeof v);
++    }
++    return a + b + sizeof v;
++}
++void nv2a_vsh_upload_restore(const void *in)
++{
++    size_t a = sizeof s_program, b = sizeof s_const;
++    uint32_t v[7];
++    memcpy(s_program, in, a);
++    memcpy(s_const, (const char *)in + a, b);
++    memcpy(v, (const char *)in + a + b, sizeof v);
++    s_load_slot = v[0]; s_load_word = v[1]; s_start_slot = v[2]; s_const_load = v[3];
++    s_const_word = v[4]; s_cxt_write = v[5]; s_program_revision = v[6];
++}
++
+ static int vsh_dump_enabled(void)
+ {
+     if (s_const_trace < 0)
+--- a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
++++ b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
+@@ -274,6 +274,7 @@
+ 
+ /* This delivery fixture records every scalar method; batching is tested separately. */
+ unsigned nv2a_pb_exec_register_span(unsigned s,unsigned m,const uint32_t *p,unsigned n){(void)s;(void)m;(void)p;(void)n;return 0;}
++unsigned nv2a_pb_exec_run(unsigned s,unsigned m,int ni,const uint32_t *p,unsigned n){(void)s;(void)m;(void)ni;(void)p;(void)n;return 0;}
+ 
+ #ifndef PUNISHER_PFB_SCOPE_EXTERNAL
+ void punisher_pfb_service_scope(int open) { (void)open; }

@@ -246,6 +246,16 @@ def vertex_cache_capability(receipt):
     return True
 
 
+def pb_runs_capability(receipt):
+    """Batched command runs (PUNISHER_PB_RUNS, docs/LOCKED_60.md): index, NOP, matrix,
+    program, constant and array-format runs of the GPU command stream in one call, with
+    exactly the word-by-word effect (PUNISHER_PB_RUNS_VERIFY). Only for an executable whose
+    receipt records the framework patch pb-runs."""
+    patches = receipt.get('framework_patch_hashes', {})
+    names = [n for n in patches if n.endswith('-pb-runs.patch')]
+    return len(names) == 1 and patches[names[0]] == digest(ROOT / 'patches/xboxrecomp' / names[0])
+
+
 def gpu_fog_capability(receipt):
     """Fogged batches on the resident (GPU) paths (framework patch gpu-fog):
     the renderer's geometry shader applies the executor's fog factor instead of
@@ -341,6 +351,7 @@ def main():
     parser.add_argument('--no-draw-merge', action='store_true', help='Rollback: every draw submitted on its own instead of merging unchanged-state runs')
     parser.add_argument('--eager-swizzled-readback', action='store_true', help='Rollback: read every swizzled render-to-texture target back at each sync instead of on CPU access')
     parser.add_argument('--no-vertex-cache', action='store_true', help='Rollback: fetch and copy the vertices of every batch again (no vertex cache)')
+    parser.add_argument('--word-dispatch', action='store_true', help='Rollback: dispatch every GPU command word on its own (no batched runs)')
     parser.add_argument('--no-render-worker', action='store_true', help='Rollback: run renderer calls on the command-walk thread (no render worker, no early releases)')
     parser.add_argument('--general-pixel-shader', action='store_true', help='Rollback: draw every state with the general combiner pixel shader instead of specialised variants')
     parser.add_argument('--no-upload-ring', action='store_true', help='Rollback: a DISCARD map for every geometry upload instead of appending to rings')
@@ -470,6 +481,9 @@ def main():
     # Repeated batches reuse their fetched vertices (docs/VERTEX_CACHE.md; gate fvc_ab_02).
     if not args.no_vertex_cache and vertex_cache_capability(receipt):
         env['PUNISHER_FIXED_VERTEX_CACHE'] = '1'
+    # Long command runs are dispatched in one call (docs/LOCKED_60.md; gate pbr_ab_01).
+    if not args.word_dispatch and pb_runs_capability(receipt):
+        env['PUNISHER_PB_RUNS'] = '1'
     if not args.no_shader_cache and shader_cache_capability(receipt):
         env['PUNISHER_SHADER_CACHE'] = str(profile / 'shader_cache')
     # Opt-in since a playtest froze with it on (playtest_freeze_01); only with

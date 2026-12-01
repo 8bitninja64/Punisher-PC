@@ -104,6 +104,8 @@ def renderer_defaults(args, profile):
         env['PUNISHER_EARLY_RELEASE'] = '1'
     if not args.no_vertex_cache:   # as Windows (docs/VERTEX_CACHE.md)
         env['PUNISHER_FIXED_VERTEX_CACHE'] = '1'
+    if not args.word_dispatch:   # as Windows (docs/LOCKED_60.md)
+        env['PUNISHER_PB_RUNS'] = '1'
     if not args.no_shader_cache:
         env['PUNISHER_SHADER_CACHE'] = str(profile / 'shader_cache')
     # Presentation, as Windows: the renderer presents to the window on the GPU
@@ -192,7 +194,7 @@ def main():
                        ('--cpu-fog', 'fog on the CPU path'), ('--no-upload-ring', 'a DISCARD map per upload'),
                        ('--eager-swizzled-readback', 'eager readback of swizzled targets'),
                        ('--general-pixel-shader', 'the general combiner pixel shader'), ('--no-render-worker', 'renderer calls on the command-walk thread'),
-                       ('--no-vertex-cache', 'no vertex cache'),
+                       ('--no-vertex-cache', 'no vertex cache'), ('--word-dispatch', 'every GPU command word on its own'),
                        ('--no-shader-cache', 'compile shaders every start'), ('--decode-level1', 'decode fast level 1'),
                        ('--gdi-present', "the window's own presenter (SDL renderer)"),
                        ('--cpu-present', 'CPU frame copies instead of the GPU frame hand-off')):

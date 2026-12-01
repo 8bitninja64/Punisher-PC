@@ -19,6 +19,7 @@ __declspec(noinline) void nv2a_pb_exec_method(uint32_t sub,uint32_t method,uint3
 }
 __declspec(noinline) int nv2a_pb_exec_constant_word(uint32_t method,uint32_t param){(void)method;(void)param;return 0;}
 unsigned nv2a_pb_exec_register_span(unsigned s,unsigned m,const uint32_t *p,unsigned n){(void)s;(void)m;(void)p;(void)n;return 0;}
+unsigned nv2a_pb_exec_run(unsigned s,unsigned m,int ni,const uint32_t *p,unsigned n){(void)s;(void)m;(void)ni;(void)p;(void)n;return 0;}
 void nv2a_pb_exec_submit(void){++submits;}
 void nv2a_pb_exec_report(void){}
 void xbox_Nv2aAckBusyBits(void){}
