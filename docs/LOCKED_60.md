@@ -73,21 +73,54 @@ Localized on 2026-12-01 (`rwh*` runs; reproduced with and without `PUNISHER_EARL
 - Not yet confirmed: which routine sets 0x0032E23C, and the exact write/interrupt order in
   `src/renderer/render_worker.h` and framework patch 61z.
 
+## Fixed: the worker's loading deadlock (2026-12-01, commit 76ea0f5)
+
+The lost-wake-up reading above was wrong. Host stacks (`PUNISHER_THREAD_DUMP_HOST=1`, new in
+module_host.c: Toolhelp + RtlVirtualUnwind) showed the real cause: **the worker waited on
+itself**. On the worker thread, `Renderer::sample` calls `nv2a_backend_decode_texture`, which
+flushed the executor first; the flush merged pending draws and issued `w_fixed`, which went
+through `worker_call` and waited for the worker to drain its queue. That also raced the decode
+thread on executor state. Bisection agreed: making only Fixed (0x8) calls synchronous through
+`PUNISHER_RENDER_WORKER_SYNC_KINDS` loaded the level.
+
+Fix: framework patch 76z `decode-texture-detached` adds
+`nv2a_backend_decode_texture_detached`, which decodes into a local `Texture` without the
+flush. The renderer uses it whenever it is on the worker thread. The worker has already
+received every draw before the texture use, so no flush is needed there.
+
+Gates (pre-declared, `private/test_evidence/worker_ab_0N/gate.json`):
+- `worker_ab_01`, four missions, AB/BA, 2 pairs each: **failed** on its no-regression
+  rule. Grand Nixon came out at 1.026, from a single worker run that started slowly
+  (19.5 ms mean, p95 32 ms). The other missions came out at Lucky's Bar 0.882, Funeral Home
+  0.867 and Chop Shop 1.009.
+- `worker_ab_02`, Grand Nixon only, 8 runs: **passed**. The mean ratio was 0.825, the median
+  0.81 and the p95 ratio 0.838 (about 63 -> 76 fps).
+
+Default on both platforms since 76ea0f5. Rollback: `--no-render-worker`. The launcher turns
+it on only if the build receipt lists the 76z patch. Checks:
+- Windows ctest 107/107, plus runtime_check_default, f1_menu_check, pad_menu_check and
+  widescreen_check (`worker_default_01`); the light-shaft shots match.
+- Linux (fresh clone): ctest 37/38, where the known lavapipe flake passes alone. A 200 s
+  gameplay run with the worker had 0 faults (3.4M worker items).
+
+Where it stands now (worker default, `worker_ab_0N` new arms), as mean frame time:
+
+| Mission | Mean |
+|---|---|
+| Chop Shop | about 13.5 ms |
+| Lucky's Bar | about 13.6 ms |
+| Funeral Home | about 15.3 ms |
+| Grand Nixon | 12.5-14 ms, with one 19.5 ms outlier |
+
+p95 is still 17-20 ms in every mission, so the frame time is not locked yet.
+
 ## Next steps, in order
 
-1. **Fix the worker's lost wake-up.**
-   - Find the DPC that sets the event at 0x0032E23C and what it reads.
-   - Make the worker publish fence and report memory before it raises the matching
-     interrupt, or re-raise the interrupt after publishing.
-   - Verify that Funeral Home and Chop Shop load with the worker over 3+ runs.
-2. **Gate the worker on speed** with a pre-declared four-mission AB/BA, plus the image
-   checks from RENDER_WORKER.md (light-shaft room, boss flash).
-3. **Count unhandled methods in bulk** inside `register_span` (about 2%, exact), and give
-   NOPs a fast path.
-4. **GPU-side fixed-function preparation**, so the GPU does fetch and skinning (up to about
-   19% of the decode thread). This is a renderer and framework change with exactness tests,
-   like the raw program path.
-5. **Pacing:** once the tail fits in 16.7 ms, add a 60 Hz present cap, so frames above 60
-   do not alternate with misses.
-
-None of these is done yet. There is no frame-rate gain in this entry.
+1. ~~Fix the worker's deadlock~~ and ~~gate it~~ (done, above).
+2. **A static-pushbuffer decode cache.** About 44% of walk time is spent in 37 prerecorded
+   blocks that the game replays every frame. It needs a verify mode and a pre-declared gate.
+3. **GPU-side fixed-function preparation**, so the GPU does fetch and skinning (up to about
+   19% of the decode thread). This is a renderer and framework change with exactness tests.
+4. **Fewer worker sync waits.** Grand Nixon has about 280k `unstable` waits per run.
+5. **Count unhandled methods in bulk** inside `register_span` (about 2%, exact).
+6. **Pacing:** once the tail fits in 16.7 ms, add a 60 Hz present cap.

@@ -219,6 +219,20 @@ def ps_spec_capability(receipt):
                for name in ('src/renderer/ps_spec.h', 'src/renderer/nv2a.hlsl', 'src/renderer/d3d11_renderer.cpp'))
 
 
+def render_worker_capability(receipt):
+    """The render worker with early releases (PUNISHER_RENDER_WORKER, docs/RENDER_WORKER.md):
+    renderer calls run on their own thread. Only for an executable whose receipt records
+    the framework patch decode-texture-detached (without it the worker deadlocked loading
+    two missions, docs/LOCKED_60.md) and the current renderer source."""
+    patches = receipt.get('framework_patch_hashes', {})
+    fix = [n for n in patches if n.endswith('-decode-texture-detached.patch')]
+    if len(fix) != 1 or patches[fix[0]] != digest(ROOT / 'patches/xboxrecomp' / fix[0]):
+        return False
+    sources = {k.replace('\\', '/'): v for k, v in receipt.get('source_sha256', {}).items()}
+    renderer = ROOT / 'src/renderer/d3d11_renderer.cpp'
+    return sources.get('src/renderer/d3d11_renderer.cpp') == digest(renderer)
+
+
 def gpu_fog_capability(receipt):
     """Fogged batches on the resident (GPU) paths (framework patch gpu-fog):
     the renderer's geometry shader applies the executor's fog factor instead of
@@ -313,6 +327,7 @@ def main():
     parser.add_argument('--cpu-fog', action='store_true', help='Rollback: fogged batches through the CPU transform instead of the GPU paths')
     parser.add_argument('--no-draw-merge', action='store_true', help='Rollback: every draw submitted on its own instead of merging unchanged-state runs')
     parser.add_argument('--eager-swizzled-readback', action='store_true', help='Rollback: read every swizzled render-to-texture target back at each sync instead of on CPU access')
+    parser.add_argument('--no-render-worker', action='store_true', help='Rollback: run renderer calls on the command-walk thread (no render worker, no early releases)')
     parser.add_argument('--general-pixel-shader', action='store_true', help='Rollback: draw every state with the general combiner pixel shader instead of specialised variants')
     parser.add_argument('--no-upload-ring', action='store_true', help='Rollback: a DISCARD map for every geometry upload instead of appending to rings')
     parser.add_argument('--no-shader-cache', action='store_true', help='Rollback: compile every shader at each start instead of reusing the cached bytecode')
@@ -433,6 +448,11 @@ def main():
         env['PUNISHER_TRACK_SWIZZLED'] = '1'
     if not args.general_pixel_shader and ps_spec_capability(receipt):
         env['PUNISHER_PS_SPEC'] = '1'
+    # Renderer calls on their own thread, releases published once earlier work is consumed
+    # (docs/RENDER_WORKER.md, docs/LOCKED_60.md; worker_ab_01).
+    if not args.no_render_worker and render_worker_capability(receipt):
+        env['PUNISHER_RENDER_WORKER'] = '1'
+        env['PUNISHER_EARLY_RELEASE'] = '1'
     if not args.no_shader_cache and shader_cache_capability(receipt):
         env['PUNISHER_SHADER_CACHE'] = str(profile / 'shader_cache')
     # Opt-in since a playtest froze with it on (playtest_freeze_01); only with

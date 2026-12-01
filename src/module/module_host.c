@@ -162,6 +162,11 @@ static void thread_dump_once(void)
     const uint8_t *mem = (const uint8_t *)g_xbox_mem_offset;
     long n = s_bound_count < MAX_BOUND_THREADS ? s_bound_count : MAX_BOUND_THREADS;
     fprintf(stderr, "[THREADS] %ld guest threads\n", n);
+    {   /* The GPU command pointers: a walk looping in a static buffer shows GET moving there. */
+        extern volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
+        volatile uint32_t *put = xbox_Nv2aRegPtr(0x800040u), *get = xbox_Nv2aRegPtr(0x800044u);
+        fprintf(stderr, "[THREADS] NV2A USER PUT=%08X GET=%08X\n", put ? (unsigned)*put : 0u, get ? (unsigned)*get : 0u);
+    }
     for (long i = 0; i < n; i++) {
         uint32_t esp = *(volatile uint32_t *)s_bound[i].table[RECOMP_REG_g_esp];
         fprintf(stderr, "[THREADS] tid=%lu esp=%08X:", s_bound[i].tid, (unsigned)esp);
@@ -175,9 +180,57 @@ static void thread_dump_once(void)
 }
 
 #if defined(_WIN32)
+#include <tlhelp32.h>
+#include <psapi.h>
+/* Every host thread's native stack (Windows): suspend, unwind with the PE tables,
+ * print module+offset per frame. Symbolize offline (tools/cpu_profile). */
+static void host_stacks_once(void)
+{
+    DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te;
+    if (snap == INVALID_HANDLE_VALUE) return;
+    te.dwSize = sizeof te;
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
+        HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+        if (!th) continue;
+        DWORD64 pcs[24]; int depth = 0;
+        if (SuspendThread(th) != (DWORD)-1) {
+            CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+            if (GetThreadContext(th, &c)) {
+                while (c.Rip && depth < 24) {
+                    DWORD64 image = 0; pcs[depth++] = c.Rip;
+                    PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &image, NULL);
+                    if (f) { void *data; DWORD64 frame; RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, f, &c, &data, &frame, NULL); }
+                    else { c.Rip = *(DWORD64 *)c.Rsp; c.Rsp += 8; }
+                }
+            }
+            ResumeThread(th);
+        }
+        CloseHandle(th);
+        fprintf(stderr, "[HOST STACK] tid=%lu", (unsigned long)te.th32ThreadID);
+        for (int i = 0; i < depth; i++) {
+            HMODULE mod = NULL; char name[MAX_PATH] = "?";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)(uintptr_t)pcs[i], &mod) && mod) {
+                char path[MAX_PATH]; GetModuleFileNameA(mod, path, MAX_PATH);
+                const char *b = strrchr(path, '\\'); snprintf(name, sizeof name, "%s", b ? b + 1 : path);
+                fprintf(stderr, " %s+0x%llX", name, (unsigned long long)(pcs[i] - (DWORD64)(uintptr_t)mod));
+            } else fprintf(stderr, " ?%llX", (unsigned long long)pcs[i]);
+        }
+        fputc('\n', stderr);
+    }
+    CloseHandle(snap);
+    fflush(stderr);
+}
 static DWORD WINAPI thread_dump_main(LPVOID arg)
 {
-    for (;;) { Sleep((DWORD)(uintptr_t)arg * 1000u); thread_dump_once(); }
+    for (;;) {
+        Sleep((DWORD)(uintptr_t)arg * 1000u);
+        thread_dump_once();
+        if (getenv("PUNISHER_THREAD_DUMP_HOST")) host_stacks_once();
+    }
 }
 #else
 static void *thread_dump_main(void *arg)

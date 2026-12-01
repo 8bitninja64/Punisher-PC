@@ -165,3 +165,13 @@ slow missions (`PUNISHER_RENDER_WORKER=1 PUNISHER_EARLY_RELEASE=1`, levels harne
 
 So the worker also has a deadlock during level loading. It stays opt-in and not a
 candidate for a default until that is found.
+
+## Deadlock fixed; default (2026-12-01)
+
+The loading deadlock was the worker waiting on itself. `Renderer::sample` ->
+`nv2a_backend_decode_texture` flushed the executor, and the flush's merged fixed draw went
+back through `worker_call`. Framework patch 76z adds `nv2a_backend_decode_texture_detached`
+(decode only, no flush), which the renderer uses on the worker thread. Gates and results are
+in docs/LOCKED_60.md. The worker is the default on Windows and Linux; rollback
+`--no-render-worker`.
+

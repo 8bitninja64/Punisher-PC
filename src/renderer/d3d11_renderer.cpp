@@ -50,10 +50,13 @@ void render_worker_absent_present(void (*)(uint32_t,uint32_t,uint32_t,int)){}
 void render_worker_absent_report(void (*)(uint32_t,uint64_t,int)){}
 void nv2a_backend_set_gpu_fog(int);
 void gpu_fog_absent(int){}
+// Fixtures define only nv2a_backend_decode_texture: the detached decode falls back to it.
+int decode_texture_detached_absent(const Nv2aTexture *t,uint32_t *out){return nv2a_backend_decode_texture(t,out);}
 #ifndef _MSC_VER
 // Linux (GCC): the same no-op fallbacks as the /alternatename lines below, as
 // weak definitions the framework's real ones replace.
 __attribute__((weak)) void nv2a_backend_set_gpu_fog(int on){gpu_fog_absent(on);}
+__attribute__((weak)) int nv2a_backend_decode_texture_detached(const Nv2aTexture *t,uint32_t *out){return decode_texture_detached_absent(t,out);}
 __attribute__((weak)) void xbox_FramebufferWindowSet(uint32_t a,uint32_t b){render_worker_absent_window2(a,b);}
 __attribute__((weak)) void xbox_FramebufferWindowPresent(uint32_t a,uint32_t b){render_worker_absent_window2(a,b);}
 __attribute__((weak)) void xbox_FramebufferWindowSetAA(uint32_t a){render_worker_absent_window1(a);}
@@ -61,6 +64,7 @@ __attribute__((weak)) void nv2a_backend_register_deferred_present(void (*f)(uint
 __attribute__((weak)) void nv2a_backend_register_report(void (*f)(uint32_t,uint64_t,int)){render_worker_absent_report(f);}
 #endif
 #pragma comment(linker,"/alternatename:nv2a_backend_set_gpu_fog=gpu_fog_absent")
+#pragma comment(linker,"/alternatename:nv2a_backend_decode_texture_detached=decode_texture_detached_absent")
 #pragma comment(linker,"/alternatename:xbox_FramebufferWindowSet=render_worker_absent_window2")
 #pragma comment(linker,"/alternatename:xbox_FramebufferWindowPresent=render_worker_absent_window2")
 #pragma comment(linker,"/alternatename:xbox_FramebufferWindowSetAA=render_worker_absent_window1")
@@ -88,6 +92,7 @@ HANDLE xbox_QueryContiguousAliases(void **physical,void **tiled,size_t *bytes);
 using Microsoft::WRL::ComPtr;
 
 namespace {
+bool decoding_on_worker();  // the render worker's thread (defined with on_render_worker)
 bool deferred_enabled=false;
 // Asynchronous guest semaphore releases (PUNISHER_ASYNC_SEMAPHORE=1, requires
 // deferred readback). Count of queued releases, read without the lock by the
@@ -900,7 +905,9 @@ private:
             std::vector<uint32_t> decoded(size_t(t.width)*t.height*faces);
             {Timer timing(counts.decode_ms,profile);
             for(UINT face=0;face<faces;++face){Nv2aTexture one=t;one.offset+=UINT(stride*face);one.cube=0;
-                if(!nv2a_backend_decode_texture(&one,decoded.data()+size_t(face)*t.width*t.height))stop("unsupported texture decode");}}
+                // On the render worker the executor runs ahead on its own thread: decode
+                // without its flush or state (framework patch decode-texture-detached).
+                if(!(decoding_on_worker()?nv2a_backend_decode_texture_detached:nv2a_backend_decode_texture)(&one,decoded.data()+size_t(face)*t.width*t.height))stop("unsupported texture decode");}}
             Timer upload_timing(counts.upload_ms,profile);
             if(!cached.texture) {
                 D3D11_TEXTURE2D_DESC d{};d.Width=t.width;d.Height=t.height;d.MipLevels=1;d.ArraySize=faces;
@@ -2338,6 +2345,7 @@ bool render_worker_enabled=false;
 const bool worker_verify=std::getenv("PUNISHER_RENDER_WORKER_VERIFY")&&std::getenv("PUNISHER_RENDER_WORKER_VERIFY")[0]=='1';
 render_worker::Ring *worker_ring=nullptr;
 thread_local bool on_render_worker=false;
+bool decoding_on_worker(){return on_render_worker;}
 bool worker_compact_inputs=false,worker_program_batch=false;
 std::map<std::string,int> worker_program_status; // walk thread only: 1 drawn, 0 CPU fallback
 int worker_fixed_status=-1;

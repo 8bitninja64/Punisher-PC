@@ -1,0 +1,92 @@
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -204,6 +204,8 @@
+  * Handles every format the executor can sample (swizzled, linear, DXT).
+  * Returns 0 if the format is not supported. */
+ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
++/* The same decode from a back end's own thread: no executor flush, no executor state. */
++int nv2a_backend_decode_texture_detached(const Nv2aTexture *tex, uint32_t *argb_out);
+ 
+ /* Complete queued raster work before publishing queue completion/readback. */
+ void nv2a_pb_exec_flush(void);
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -925,39 +925,58 @@
+ }
+ 
+ static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb);
++static int sample_tex(const Texture *t, uint32_t face_offset,
++                      uint32_t u, uint32_t v, uint32_t *argb);
+ 
+-int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
++/* Decode into a local Texture: every field the sampler reads is set here, so the
++ * result equals the former decode through stage 0 (borrowed, then restored), and no
++ * executor state is touched. sample_tex's cache is thread-local. */
++static int decode_texture_local(const Nv2aTexture *tex, uint32_t *argb_out)
+ {
+-    nv2a_pb_exec_flush();
+-    Texture saved = s_gpu.texs[0];
++    Texture t;
+     uint32_t x, y;
+     int ok = 1;
+ 
+-    s_gpu.texs[0].offset = tex->offset;
+-    s_gpu.texs[0].width  = tex->width;
+-    s_gpu.texs[0].height = tex->height;
+-    s_gpu.texs[0].pitch  = tex->pitch;
+-    s_gpu.texs[0].color  = tex->color;
+-    s_gpu.texs[0].addr_u = 3;
+-    s_gpu.texs[0].addr_v = 3;
+-    s_gpu.texs[0].palette = tex->palette;
+-    s_gpu.texs[0].levels = 1;
+-    s_gpu.texs[0].filter = 0;
+-    s_gpu.texs[0].cube   = tex->cube;
+-    s_gpu.texs[0].border = tex->border;
+-    s_gpu.texs[0].border_color = tex->border_color;
+-    s_gpu.texs[0].valid  = 1;
+-    xbox_swizzle_layout(&s_gpu.texs[0].layout, tex->width, tex->height);
++    memset(&t, 0, sizeof t);
++    t.offset = tex->offset;
++    t.width  = tex->width;
++    t.height = tex->height;
++    t.pitch  = tex->pitch;
++    t.color  = tex->color;
++    t.addr_u = 3;
++    t.addr_v = 3;
++    t.palette = tex->palette;
++    t.levels = 1;
++    t.filter = 0;
++    t.cube   = tex->cube;
++    t.border = tex->border;
++    t.border_color = tex->border_color;
++    t.valid  = 1;
++    xbox_swizzle_layout(&t.layout, tex->width, tex->height);
+     for (y = 0; y < tex->height && ok; y++)
+         for (x = 0; x < tex->width; x++)
+-            if (!sample_texture(x, y, &argb_out[(size_t)y * tex->width + x])) {
++            if (!sample_tex(&t, 0, x, y, &argb_out[(size_t)y * tex->width + x])) {
+                 ok = 0;
+                 break;
+             }
+-    s_gpu.texs[0] = saved;
+     return ok;
+ }
+ 
++int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
++{
++    nv2a_pb_exec_flush();
++    return decode_texture_local(tex, argb_out);
++}
++
++/* For a back end that runs its calls on its own thread, after the executor queued
++ * them in order: no flush (anything still pending in the executor comes later in the
++ * stream, and flushing it from another thread races the executor) and no executor
++ * state. */
++int nv2a_backend_decode_texture_detached(const Nv2aTexture *tex, uint32_t *argb_out)
++{
++    return decode_texture_local(tex, argb_out);
++}
++
+ /* Swizzled colour surfaces (SURFACE_FORMAT type 2, log2 width/height in bits
+  * 16-19/24-27): render-to-texture. The pixel at (x, y) lives at the same
+  * Morton offset a swizzled texture of that size uses, so the texture sampler
