@@ -2127,18 +2127,23 @@ i.v2=float4(raw.uv,0,1);uint stateBase=i.state*192;
         static const char *path=std::getenv("PUNISHER_FRAME_DUMP");
         static const uint64_t at=std::getenv("PUNISHER_FRAME_DUMP_AT")?std::strtoull(std::getenv("PUNISHER_FRAME_DUMP_AT"),nullptr,10):1500;
         // With PUNISHER_FRAME_DUMP_TRIGGER=<file>: the first frame after that
-        // file exists (the benchmark's measurement trigger), once.
-        static const char *trigger=std::getenv("PUNISHER_FRAME_DUMP_TRIGGER");static bool done=false;
-        if(!path||done)return;
-        if(trigger){if(GetFileAttributesA(trigger)==INVALID_FILE_ATTRIBUTES)return;}
+        // file exists (the benchmark's measurement trigger); re-armed when the
+        // file is removed, each later dump numbered (<path>.1.bmp, ...).
+        static const char *trigger=std::getenv("PUNISHER_FRAME_DUMP_TRIGGER");static bool done=false;static unsigned count=0;
+        if(!path)return;
+        if(trigger){if(GetFileAttributesA(trigger)==INVALID_FILE_ATTRIBUTES){done=false;return;}}
         else if(handoff_frames!=at)return;
+        if(done)return;
         done=true;
+        char numbered[1024];
+        if(count)std::snprintf(numbered,sizeof numbered,"%s.%u.bmp",path,count);
+        ++count;
         D3D11_TEXTURE2D_DESC d{};source->GetDesc(&d);d.Width=w;d.Height=h;
         d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;d.MiscFlags=0;
         ComPtr<ID3D11Texture2D> staging;checked(device->CreateTexture2D(&d,nullptr,&staging),"frame dump staging");
         D3D11_BOX box{0,0,0,w,h,1};context->CopySubresourceRegion(staging.Get(),0,0,0,0,source,0,&box);
         D3D11_MAPPED_SUBRESOURCE m{};checked(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&m),"frame dump map");
-        FILE *f=std::fopen(path,"wb");
+        FILE *f=std::fopen(count>1?numbered:path,"wb");
         if(f){BITMAPFILEHEADER bh{};BITMAPINFOHEADER info{};
             bh.bfType=0x4D42;bh.bfOffBits=sizeof bh+sizeof info;bh.bfSize=bh.bfOffBits+w*h*4;
             info.biSize=sizeof info;info.biWidth=LONG(w);info.biHeight=-LONG(h);info.biPlanes=1;info.biBitCount=32;
