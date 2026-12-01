@@ -60,6 +60,8 @@ public:
         if(!game_thread||!QueryPerformanceFrequency(&frequency)){std::fputs("[BENCH ERROR] timing initialization\n",stderr);std::exit(95);}
         rows.reserve(min_wall_ms?100000:limit);
     }
+    // PUNISHER_CPU_CAPTURE_MS / _LIMIT: sampling interval and sample cap (default 8 ms, 4096).
+    static unsigned capture_env(const char *name,unsigned fallback){const char *v=std::getenv(name);int n=v?std::atoi(v):0;return n>0?(unsigned)n:fallback;}
     void flip(unsigned long long texture,unsigned long long readback) {
         if(!output||!trigger)return;
         if(!active&&GetFileAttributesA(trigger)==INVALID_FILE_ATTRIBUTES)return;
@@ -78,10 +80,10 @@ public:
         else {
             active=true;started=now;
             if(!probe_pfb_start(std::getenv("PUNISHER_PFB_CAPTURE"),GetThreadId(game_thread))){std::fputs("[BENCH ERROR] PFB capture initialization\n",stderr);std::exit(95);}
-            if(!probe_cpu_capture_start_pair(std::getenv("PUNISHER_CPU_CAPTURE"),std::getenv("PUNISHER_GAME_CPU_CAPTURE"),(std::getenv("PUNISHER_CPU_CAPTURE_SUBMIT")&&g_submit_thread_id.load())?g_submit_thread_id.load():GetThreadId(game_thread),8,4096)){
+            if(!probe_cpu_capture_start_pair(std::getenv("PUNISHER_CPU_CAPTURE"),std::getenv("PUNISHER_GAME_CPU_CAPTURE"),(std::getenv("PUNISHER_CPU_CAPTURE_SUBMIT")&&g_submit_thread_id.load())?g_submit_thread_id.load():GetThreadId(game_thread),capture_env("PUNISHER_CPU_CAPTURE_MS",8),capture_env("PUNISHER_CPU_CAPTURE_LIMIT",4096))){
                 std::fputs("[BENCH ERROR] CPU capture initialization\n",stderr);std::exit(95);
             }
-            std::fputs("[BENCH] measurement started\n",stderr);
+            std::fprintf(stderr,"[BENCH] measurement started qpc=%lld freq=%lld\n",(long long)now.QuadPart,(long long)frequency.QuadPart);
         }
         previous=now;previous_gpu=gpu;previous_game=game;previous_process=process;
         previous_texture=texture;previous_readback=readback;

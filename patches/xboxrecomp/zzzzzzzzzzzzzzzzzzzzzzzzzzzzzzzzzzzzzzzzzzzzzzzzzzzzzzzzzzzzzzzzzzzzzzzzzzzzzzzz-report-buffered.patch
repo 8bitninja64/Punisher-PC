@@ -1,0 +1,59 @@
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -168,8 +168,35 @@
+     return "";
+ }
+ 
++static void pb_scan_report_body(void);
++
++/* The periodic report runs on the walk's thread, mid-frame. stderr is
++ * unbuffered, so each of its ~150 lines was a write of its own: a 5-7 ms
++ * hitch every ten seconds in a frame-capped game. Buffered for the report and
++ * written in one piece; PUNISHER_REPORT_UNBUFFERED=1 restores line-by-line
++ * output (for a report that crashes part-way). */
+ void nv2a_pb_scan_report(void)
+ {
++    static char *buf;
++    static int unbuffered = -1;
++    LARGE_INTEGER t0, t1, f;
++    if (unbuffered < 0) {
++        const char *v = getenv("PUNISHER_REPORT_UNBUFFERED");
++        unbuffered = v && v[0] == '1';
++    }
++    if (!buf && !unbuffered) buf = (char *)malloc(1u << 18);
++    QueryPerformanceCounter(&t0);
++    if (buf) setvbuf(stderr, buf, _IOFBF, 1u << 18);
++    pb_scan_report_body();
++    fflush(stderr);
++    if (buf) setvbuf(stderr, NULL, _IONBF, 0);
++    QueryPerformanceCounter(&t1);
++    QueryPerformanceFrequency(&f);
++    fprintf(stderr, "[PB REPORT] %.2f ms\n", (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart);
++}
++
++static void pb_scan_report_body(void)
++{
+     if(register_span_audit>0)fprintf(stderr,"[REGISTER SPANS] enabled=%d declared_packets=%llu declared_words=%llu\n",
+         register_span_enabled,register_span_packets,register_span_words);
+ 
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1410,6 +1410,7 @@
+ static void nv2a_ack_busy_bits(int flip_held)
+ {
+     volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
++    int held = -1;   /* xbox_VblankAckHeld, read once per pass when needed */
+ 
+     if (!regs)
+         return;
+@@ -1425,7 +1426,9 @@
+          * vblank and the DPC's read of PMC_INTR_0 took the vblank away
+          * from the DPC: no ack, no count, and the title's present at
+          * vblank slipped a frame. */
+-        if (xbox_VblankAckHeld()) {
++        if ((NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0 ||
++             NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0) &&
++            (held < 0 ? (held = xbox_VblankAckHeld()) : held)) {
+             if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
+                 mask &= ~NV2A_ACK_PMC_INTR_PCRTC;
+             else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)

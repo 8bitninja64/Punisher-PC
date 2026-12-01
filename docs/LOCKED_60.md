@@ -177,6 +177,25 @@ Notes:
 - On a fixed-refresh display that is not a multiple of 60 Hz (this laptop's panel is about 232 Hz), each frame is
   shown for 3 or 4 refreshes; a 60/120/240 Hz mode or G-Sync/FreeSync shows it evenly.
 
+### Hitches (80z report-buffered)
+
+`tools/cpu_profile/hitch_frames.py RUN DECODE.json GAME.json` lines the 2 ms stack samples of both threads
+(`PUNISHER_CPU_CAPTURE_MS=2 PUNISHER_CPU_CAPTURE_LIMIT=16384`) up with each slow frame's flip window and ranks what
+is over-represented. The top cause was `fprintf` inside the executor's periodic report: every 10 s, about 150
+unbuffered stderr writes on the walk thread took 3.5-6.9 ms. Framework patch 80z buffers stderr for the report
+(0.08-0.13 ms now; `PUNISHER_REPORT_UNBUFFERED=1` restores line-by-line output) and reads the vblank-ack clock once
+per ack pass instead of once per register. Capped, 8 runs over missions 1/2/4/8 (cap_01/confirm_pacing.out):
+
+| Mission | Worst frame | Over 17.7 ms | Within 1 ms of 16.67 |
+|---|---|---|---|
+| Chop Shop | 18.9 / 20.5 ms | 0.3 / 0.4% | 99.2% |
+| Lucky's Bar | 17.6 / 19.7 | 0.0 / 0.6% | 100 / 99.2% |
+| Funeral Home | 17.8 / 18.6 | 0.1 / 0.3% | 99.8 / 99.3% |
+| Grand Nixon | 17.1 / 18.1 | 0.0 / 0.1% | 100 / 99.8% |
+
+The worst frames were 21-28 ms before. What remains is one or two frames a run within about 2-4 ms of the
+period, with no single cause in either thread's samples.
+
 ## Next steps, in order
 
 1. ~~Fix the worker's deadlock~~ and ~~gate it~~ (done, above).
