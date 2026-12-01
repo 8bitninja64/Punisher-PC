@@ -53,7 +53,14 @@ The menu now follows the Tenchu Z recomp's layout and controller handling:
   - Back+Start held together and Guide never reach the game;
   - the menu reads the physical pads through `punisher_controller_raw_state`.
 - **The game keeps running** while the menu is open: it is not paused, unlike Tenchu Z.
-- **Graphics.** Internal resolution 1x–4x. The choice is written to `settings.ini` in the
+- **Graphics: frame rate.** 60 fps (locked, the default), 120 fps or Uncapped. It changes
+  at the game thread's next frame (`punisher_frame_cap_set`, src/patches/frame_cap.h) and is
+  saved as `fps_cap=N` in `settings.ini`; both launchers use it at the next start when
+  `--fps-cap` is not given (docs/LOCKED_60.md). The game's step never goes below 1/120 s,
+  so above 120 fps it runs fast; the menu says so. Check:
+  `tools/uncensor_candidate/fps_menu_check.py` (controller: 60 -> 120 -> uncapped -> 60,
+  each logged by the limiter and saved; evidence fps_menu_01).
+- **Graphics: resolution.** Internal resolution 1x–4x. The choice is written to `settings.ini` in the
   play profile (`PUNISHER_SETTINGS`), and `scripts/play_native.py` applies it at the next
   start when `--render-scale` is not given (docs/RENDER_SCALE.md).
 - **Test hook.** `PUNISHER_MENU_PAD_LIVE=<file>` takes lines of `<hex XInput buttons> <ms>`,

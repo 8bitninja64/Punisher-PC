@@ -134,6 +134,18 @@ class PlayLauncher(unittest.TestCase):
                 (root/name).write_bytes(b'changed')
                 self.assertFalse(play.upload_ring_capability(receipt))
 
+    def test_saved_fps_cap(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'settings.ini'
+            self.assertEqual(play.saved_fps_cap(path),60)
+            path.write_text('# menu\nrender_scale=2\nfps_cap=120\n')
+            self.assertEqual(play.saved_fps_cap(path),120)
+            self.assertEqual(play.saved_render_scale(path),2)
+            path.write_text('fps_cap=0\n')
+            self.assertEqual(play.saved_fps_cap(path),0)
+            path.write_text('fps_cap=5\n')
+            self.assertEqual(play.saved_fps_cap(path),60)
+
     def test_saved_render_scale(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'settings.ini'

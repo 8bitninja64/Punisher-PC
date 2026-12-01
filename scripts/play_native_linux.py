@@ -29,7 +29,7 @@ import subprocess
 import sys
 
 from benchmark_checkpoint import ROOT, FIXTURE, EXPECTED_XBE, digest, inventory
-from play_native import RUNPB_RETURN_ENV, saved_render_scale, seed_saves, uncensor_environment
+from play_native import RUNPB_RETURN_ENV, saved_fps_cap, saved_render_scale, seed_saves, uncensor_environment
 
 EXE = ROOT / 'build/linux/punisher_linux'
 GP_JIT = ROOT / 'build/linux/audio/punisher_gp_jit.so'
@@ -151,7 +151,8 @@ def game_defaults(args):
     if not args.aspect_4x3:
         env['PUNISHER_WIDESCREEN'] = '1'
         env['RECOMP_DISPLAY_ASPECT'] = '16:9'
-    fps_cap = getattr(args, 'fps_cap', 60)
+    fps_cap = getattr(args, 'fps_cap', None)
+    fps_cap = 60 if fps_cap is None else fps_cap
     if fps_cap:   # as Windows: the game thread's frame limiter (docs/LOCKED_60.md)
         env['PUNISHER_FRAME_CAP'] = str(fps_cap)
     return env
@@ -207,7 +208,7 @@ def main():
     parser.add_argument('--legacy-audio', action='store_true', help='Explicit diagnostic control: the older audio bypass')
     # Rollbacks, named as in scripts/play_native.py.
     parser.add_argument('--aspect-4x3', action='store_true', help='Rollback: the original 4:3 projection and display')
-    parser.add_argument('--fps-cap', type=int, default=60, help='Frame-rate limit on the game thread (default 60); 0 runs uncapped')
+    parser.add_argument('--fps-cap', type=int, default=None, help='Frame-rate limit on the game thread (default: the F1 menu choice, else 60); 0 runs uncapped')
     parser.add_argument('--guest-vsync', action='store_true', help="Rollback: keep the game's own per-frame vsync wait")
     parser.add_argument('--guest-vsync-off', action='store_true', help='Compatibility: the default already turns the switch off')
     parser.add_argument('--no-runpb-guard', action='store_true', help='Rollback: no RunPushBuffer return guard/fixup throttle (also keeps the vsync wait)')
@@ -257,6 +258,8 @@ def main():
     env.update(audio)
     env.update(controller_environment())
     env.update(uncensor_environment(args.retail))
+    if getattr(args, 'fps_cap', None) is None:   # as Windows: the F1 menu's saved choice, else 60
+        args.fps_cap = saved_fps_cap(profile / 'settings.ini')
     env.update(game_defaults(args))
     report = dict(platform='linux', renderer=env['PUNISHER_RENDERER'], audio_backend=audio_name,
                   executable=str(EXE), executable_sha256=exe_hash, saves=str(saves),

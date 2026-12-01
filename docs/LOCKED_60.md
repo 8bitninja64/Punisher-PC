@@ -158,7 +158,9 @@ function (sub_00194970, once per game frame) until a deadline one period after t
 is a high-resolution timer sleep; the last 0.7 ms is spun. A late frame moves the next deadline to now + period, so
 frames never burst to catch up. The engine's variable timestep sees an even 16.67 ms, and a late frame simply has a
 longer step: there is no drop to 30 as a vsync wait would give. The launcher passes `--fps-cap 60` by default
-(`--fps-cap 0` runs uncapped, any other value sets that rate).
+(`--fps-cap 0` runs uncapped, any other value sets that rate). The F1 menu's Graphics page changes it live
+(60 / 120 / uncapped) and saves it to the profile's `settings.ini`, which both launchers use when `--fps-cap` is not
+given (docs/F1_MENU.md).
 
 Pacing in active play (cap_01, harness without the mid-measurement screenshot, 900 frames, one run each):
 
@@ -176,6 +178,11 @@ Notes:
 - `levels_01/play_env.json` is generated with `--fps-cap 0`, so speed gates still measure throughput.
 - On a fixed-refresh display that is not a multiple of 60 Hz (this laptop's panel is about 232 Hz), each frame is
   shown for 3 or 4 refreshes; a 60/120/240 Hz mode or G-Sync/FreeSync shows it evenly.
+
+Loading is not slowed (load_01, missions 1/4/8, 3 runs each way, alternating order): the frame benchmark starts
+at the Start Mission press and the load ends where the intro starts flipping steadily. Capped medians 0.97 / 1.00 /
+0.97 s, uncapped 1.01 / 0.98 / 0.99 s. A mission loads in about a second of ~100 ms blocking flips, which the limiter
+never waits on.
 
 ### Hitches (80z report-buffered)
 

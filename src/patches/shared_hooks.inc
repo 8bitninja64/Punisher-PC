@@ -170,14 +170,21 @@ static void cap_relax(void) {}
 #endif
 static int64_t cap_period_ns = -1, cap_next_ns;
 static unsigned long long cap_frames, cap_late, cap_wait_ns, cap_report_ns;
+/* The F1 menu's live choice (src/patches/frame_cap.h): -1 none pending. */
+static volatile long cap_request = -1;
+void punisher_frame_cap_set(int fps) { cap_request = fps < 0 ? 0 : fps; }
 static void frame_cap_tick(void)
 {
     int64_t now;
-    if (cap_period_ns < 0) {
+    long request = cap_request;
+    if (cap_period_ns < 0 || request >= 0) {
         const char *v = getenv("PUNISHER_FRAME_CAP");
-        int fps = v ? atoi(v) : 0;
+        int fps = request >= 0 ? (int)request : v ? atoi(v) : 0;
+        if (request >= 0) cap_request = -1;
         cap_period_ns = fps >= 10 && fps <= 1000 ? 1000000000 / fps : 0;
+        cap_next_ns = 0;
         if (cap_period_ns) fprintf(stderr, "[FRAME CAP] %d fps\n", fps);
+        else if (request >= 0) fprintf(stderr, "[FRAME CAP] off\n");
     }
     if (!cap_period_ns) return;
     now = cap_now_ns();

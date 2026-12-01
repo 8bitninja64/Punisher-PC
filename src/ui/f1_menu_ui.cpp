@@ -13,6 +13,7 @@ extern "C" {
 #include "../patches/uncensored/asset_overlay.h"
 #include "../patches/cheats/cheats.h"
 #include "../patches/widescreen/widescreen.h"
+#include "../patches/frame_cap.h"
 }
 
 namespace {
@@ -49,6 +50,8 @@ bool s_quit_popup;
 // Render scale chosen in the menu, applied by the launcher at the next start
 // (PUNISHER_SETTINGS names the file; scripts/play_native.py reads it).
 int s_scale_now = 1, s_scale_saved = 0;
+// Frame-rate limit now in force (0 uncapped), from PUNISHER_FRAME_CAP at start.
+int s_fps_cap = 0;
 
 void apply_uncensored(bool on)
 {
@@ -74,24 +77,30 @@ void set_open(bool open)
     fflush(stderr);
 }
 
-int read_saved_scale()
+// settings.ini in the play profile (PUNISHER_SETTINGS): render_scale=N and
+// fps_cap=N; the launchers read it at start. A missing key is -1.
+struct Settings { int scale = -1, fps = -1; };
+
+Settings read_settings()
 {
+    Settings s;
     const char *path = getenv("PUNISHER_SETTINGS");
-    if (!path || !*path)
-        return 0;
-    FILE *f = fopen(path, "r");
+    FILE *f = path && *path ? fopen(path, "r") : nullptr;
     if (!f)
-        return 0;
+        return s;
     char line[128];
-    int scale = 0;
-    while (fgets(line, sizeof line, f))
-        if (sscanf(line, "render_scale=%d", &scale) == 1)
-            break;
+    int v;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "render_scale=%d", &v) == 1 && v >= 1 && v <= 4)
+            s.scale = v;
+        else if (sscanf(line, "fps_cap=%d", &v) == 1 && v >= 0 && v <= 1000)
+            s.fps = v;
+    }
     fclose(f);
-    return scale >= 1 && scale <= 4 ? scale : 0;
+    return s;
 }
 
-bool save_scale(int scale)
+bool write_settings(const Settings &s)
 {
     const char *path = getenv("PUNISHER_SETTINGS");
     if (!path || !*path)
@@ -99,11 +108,43 @@ bool save_scale(int scale)
     FILE *f = fopen(path, "w");
     if (!f)
         return false;
-    fprintf(f, "# Written by the F1 menu; read by scripts/play_native.py at start.\nrender_scale=%d\n", scale);
-    const bool ok = fclose(f) == 0;
+    fputs("# Written by the F1 menu; read by scripts/play_native.py at start.\n", f);
+    if (s.scale > 0)
+        fprintf(f, "render_scale=%d\n", s.scale);
+    if (s.fps >= 0)
+        fprintf(f, "fps_cap=%d\n", s.fps);
+    return fclose(f) == 0;
+}
+
+int read_saved_scale()
+{
+    const int scale = read_settings().scale;
+    return scale > 0 ? scale : 0;
+}
+
+bool save_scale(int scale)
+{
+    Settings s = read_settings();
+    s.scale = scale;
+    const bool ok = write_settings(s);
     fprintf(stderr, "[F1 MENU] render scale %dx saved for the next start\n", scale);
     fflush(stderr);
     return ok;
+}
+
+// Frame-rate limit: applied live on the game thread and saved for next time.
+void set_fps_cap(int fps)
+{
+    punisher_frame_cap_set(fps);
+    s_fps_cap = fps;
+    Settings s = read_settings();
+    s.fps = fps;
+    write_settings(s);
+    if (fps)
+        fprintf(stderr, "[F1 MENU] frame rate %d fps\n", fps);
+    else
+        fprintf(stderr, "[F1 MENU] frame rate uncapped\n");
+    fflush(stderr);
 }
 
 void load_fonts()
@@ -282,16 +323,32 @@ void draw_display(uint32_t w, uint32_t h, const F1MenuPlatform &platform)
     ImGui::TextDisabled("Window %u x %u", w, h);
 }
 
+void draw_frame_rate()
+{
+    static const int caps[] = {60, 120, 0};
+    static const char *const labels[] = {"60 fps  (locked, recommended)", "120 fps", "Uncapped"};
+    ImGui::TextUnformatted("Frame rate");
+    for (int i = 0; i < 3; ++i)
+        if (ImGui::RadioButton(labels[i], s_fps_cap == caps[i]) && s_fps_cap != caps[i])
+            set_fps_cap(caps[i]);
+    if (s_fps_cap != 0 && s_fps_cap != 60 && s_fps_cap != 120)
+        ImGui::TextDisabled("Started with a %d fps limit.", s_fps_cap);
+    note("Changes now. The game's steps never go below 1/120 s, so above 120 fps it runs fast; "
+         "a refresh rate that is a multiple of the limit (60/120/240 Hz) or G-Sync/FreeSync looks smoothest.");
+}
+
 void draw_graphics(const F1MenuPlatform &platform)
 {
+    focus_first_option();
+    draw_frame_rate();
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
     if (!platform.render_scale) {
         ImGui::TextUnformatted("Internal resolution: 1x (640 x 480)");
         note("Higher internal resolution is not in this platform's renderer yet.");
-        if (s_focus_to == Focus::Content)
-            s_focus_to = Focus::None;
         return;
     }
-    focus_first_option();
     static const char *const labels[] = {"1x  (640 x 480, original)", "2x  (1280 x 960)", "3x  (1920 x 1440)",
                                          "4x  (2560 x 1920)"};
     const bool can_save = getenv("PUNISHER_SETTINGS") && *getenv("PUNISHER_SETTINGS");
@@ -514,6 +571,8 @@ void f1_menu_ui_setup(void)
     const char *scale = getenv("PUNISHER_RENDER_SCALE");
     s_scale_now = scale && atoi(scale) >= 1 && atoi(scale) <= 4 ? atoi(scale) : 1;
     s_scale_saved = read_saved_scale();
+    const char *cap = getenv("PUNISHER_FRAME_CAP");
+    s_fps_cap = cap && atoi(cap) >= 10 && atoi(cap) <= 1000 ? atoi(cap) : 0;
 }
 
 void f1_menu_ui_tick(uint64_t now)
