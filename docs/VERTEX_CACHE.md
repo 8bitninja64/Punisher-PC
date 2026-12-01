@@ -1,6 +1,8 @@
-# Fixed vertex cache (2026-12-01)
+# Vertex cache (2026-12-01)
 
-`PUNISHER_FIXED_VERTEX_CACHE=1`, framework patch `*-fixed-vertex-cache.patch` (77z).
+`PUNISHER_FIXED_VERTEX_CACHE=1`, framework patches `*-fixed-vertex-cache.patch` (77z) and
+`*-vertex-cache-shared.patch` (78z). **Default on both platforms since gate fvc_ab_02**;
+rollback `--no-vertex-cache`.
 Part of the locked-60 work (docs/LOCKED_60.md).
 
 ## Why
@@ -73,7 +75,7 @@ ratio 0.972; all 32 runs 900 frames, 0 faults). The gain is real where the stati
 dominate: in Funeral Home and Lucky's Bar every new run is faster than every ref run. The Chop Shop and
 Grand Nixon do not move, so the decode prep the cache removes is not their limit.
 
-**Decision:** not a default. The patch stays in the build and the cache stays opt-in
+**Decision then:** not a default. The patch stayed in the build and the cache stays opt-in
 (`PUNISHER_FIXED_VERTEX_CACHE=1`); with the variable unset, the code path is unchanged. Its
 entries (proven-equal fetched vertices) are the base for the next step: keeping cached
 geometry resident on the GPU, so a hit also skips the renderer's per-draw copy and upload.
@@ -84,4 +86,69 @@ same time, pressing keys and killing the game with `taskkill //IM`. With every p
 killed, the clean verify run `fvv5` verified 2.60M hits with 0 mismatches and loaded
 normally.
 
-Opt-in only: set `PUNISHER_FIXED_VERTEX_CACHE=1` in the environment. The launchers do not set it.
+## Shared form and program vertex cache (patch 78z `vertex-cache-shared`)
+
+A profile with the fixed cache on (Funeral Home, decode thread) showed what a hit still cost:
+skinning 7.3%, `w_fixed` 5.4% (a 144-byte copy of every vertex for the render worker) and
+the proof memcmp about 3.4%. The Chop Shop did not move with the fixed cache because its
+programmable path costs as much as the fixed one (16.4% vs 15.5% inclusive; `w_program` 8.6%).
+
+**Shared form.** A cache entry's inputs and triangle list now live in one reference-counted
+block that is never written after it is built (`FvcShared`; `nv2a_fixed_retain` /
+`nv2a_fixed_release`). On a fixed hit:
+- the executor writes only the matrix-dependent values: position and w, 20 bytes a vertex;
+- `w_fixed` copies those 20 bytes, keeps the entry's lanes and triangles by reference and
+  holds a reference until the worker has drawn;
+- the renderer assembles the lanes while packing (`queue_indexed_fixed`).
+
+`PUNISHER_FIXED_SHARED=0` copies every lane again.
+
+**Program vertex cache.** Programmable inputs are raw attributes with no per-draw
+preparation, so a proven hit reuses the whole input array and triangle list. `w_program`
+keeps them by reference. The proof is the same as the fixed cache's: the layout, the index
+list, the immediate values the used lanes read, and memcmp of every guest byte range read
+(for the raw 24-byte form, attributes 0-2). Other details:
+- the program cache shares the memory budget;
+- an entry is built on a key's second sighting, so one-off draws cost no copy;
+- it has 16384 slots and reports every 5 s as `[PROGRAM VERTEX CACHE]`.
+
+**Verify mode** (`PUNISHER_FIXED_VERTEX_CACHE_VERIFY=1`) runs the full path on every hit:
+- the executor compares the shared form's lanes, position and w, and the program entries'
+  inputs and triangles;
+- the renderer assembles the shared form and compares it with the full path's inputs, and
+  stops on any difference.
+
+`fvv6` ran it in the four gate missions with 0 mismatches:
+
+| Mission | Fixed hits verified | Program hits verified |
+|---|---|---|
+| Chop Shop | 2.59M | 1.21M |
+| Lucky's Bar | 2.01M | 1.57M |
+| Funeral Home | 2.52M | 0.65M |
+| Grand Nixon | 1.83M | 2.00M |
+
+Quick looks (2 pairs each):
+- Funeral Home, shared form vs copy: 13.97 vs 14.23 ms (p95 17.35 vs 18.12).
+- Chop Shop, cache vs launcher defaults: 11.99 vs 13.10 ms.
+
+Gate `private/test_evidence/fvc_ab_02` (pre-declared, same criteria as fvc_ab_01): **PASSED**.
+Every mission is faster, with all 32 runs 900 frames and 0 faults:
+
+| Mission | Ref mean | New mean | Mean ratio | Ref p95 | New p95 | p95 ratio |
+|---|---|---|---|---|---|---|
+| 1 Chop Shop | 13.40 ms | 12.42 ms | 0.927 | 17.71 | 16.38 | 0.925 |
+| 2 Lucky's Bar | 13.59 ms | 12.90 ms | 0.949 | 18.02 | 17.10 | 0.949 |
+| 4 Funeral Home | 15.35 ms | 13.67 ms | 0.891 | 20.16 | 17.38 | 0.862 |
+| 8 Grand Nixon | 14.03 ms | 13.00 ms | 0.927 | 18.90 | 17.55 | 0.929 |
+
+The median mean ratio is 0.927 and the median p95 ratio 0.927. The other default
+requirements:
+- verify runs in all four missions: `fvv6`, 0 mismatches;
+- light-shaft shots: cache-on and cache-off pairs differ no more than two shots from the same
+  arm (an animated scene);
+- Windows ctest: 107/107;
+- launcher rollback `--no-vertex-cache` (parity test passes).
+- Linux (fresh clone at a323643, patch applied fresh): a 200 s gameplay run in verify mode
+  with 0 faults; 1.01M fixed and 0.40M program hits verified, scene correct.
+
+Rollback: `--no-vertex-cache` (both launchers). `PUNISHER_FIXED_SHARED=0` keeps the cache but copies every lane.

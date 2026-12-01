@@ -233,6 +233,19 @@ def render_worker_capability(receipt):
     return sources.get('src/renderer/d3d11_renderer.cpp') == digest(renderer)
 
 
+def vertex_cache_capability(receipt):
+    """The vertex cache (PUNISHER_FIXED_VERTEX_CACHE, docs/VERTEX_CACHE.md): repeated fixed and
+    programmable batches reuse their fetched vertices, proven equal by memcmp, and hand them to
+    the renderer by reference. Only for an executable whose receipt records both framework
+    patches, fixed-vertex-cache and vertex-cache-shared."""
+    patches = receipt.get('framework_patch_hashes', {})
+    for suffix in ('-fixed-vertex-cache.patch', '-vertex-cache-shared.patch'):
+        names = [n for n in patches if n.endswith(suffix)]
+        if len(names) != 1 or patches[names[0]] != digest(ROOT / 'patches/xboxrecomp' / names[0]):
+            return False
+    return True
+
+
 def gpu_fog_capability(receipt):
     """Fogged batches on the resident (GPU) paths (framework patch gpu-fog):
     the renderer's geometry shader applies the executor's fog factor instead of
@@ -327,6 +340,7 @@ def main():
     parser.add_argument('--cpu-fog', action='store_true', help='Rollback: fogged batches through the CPU transform instead of the GPU paths')
     parser.add_argument('--no-draw-merge', action='store_true', help='Rollback: every draw submitted on its own instead of merging unchanged-state runs')
     parser.add_argument('--eager-swizzled-readback', action='store_true', help='Rollback: read every swizzled render-to-texture target back at each sync instead of on CPU access')
+    parser.add_argument('--no-vertex-cache', action='store_true', help='Rollback: fetch and copy the vertices of every batch again (no vertex cache)')
     parser.add_argument('--no-render-worker', action='store_true', help='Rollback: run renderer calls on the command-walk thread (no render worker, no early releases)')
     parser.add_argument('--general-pixel-shader', action='store_true', help='Rollback: draw every state with the general combiner pixel shader instead of specialised variants')
     parser.add_argument('--no-upload-ring', action='store_true', help='Rollback: a DISCARD map for every geometry upload instead of appending to rings')
@@ -453,6 +467,9 @@ def main():
     if not args.no_render_worker and render_worker_capability(receipt):
         env['PUNISHER_RENDER_WORKER'] = '1'
         env['PUNISHER_EARLY_RELEASE'] = '1'
+    # Repeated batches reuse their fetched vertices (docs/VERTEX_CACHE.md; gate fvc_ab_02).
+    if not args.no_vertex_cache and vertex_cache_capability(receipt):
+        env['PUNISHER_FIXED_VERTEX_CACHE'] = '1'
     if not args.no_shader_cache and shader_cache_capability(receipt):
         env['PUNISHER_SHADER_CACHE'] = str(profile / 'shader_cache')
     # Opt-in since a playtest froze with it on (playtest_freeze_01); only with

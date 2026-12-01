@@ -114,15 +114,30 @@ Where it stands now (worker default, `worker_ab_0N` new arms), as mean frame tim
 
 p95 is still 17-20 ms in every mission, so the frame time is not locked yet.
 
+## Where it stands after the vertex cache (fvc_ab_02 new arms)
+
+| Mission | Mean | p95 |
+|---|---|---|
+| Chop Shop | 12.4 ms | 16.4 ms |
+| Lucky's Bar | 12.9 ms | 17.1 ms |
+| Funeral Home | 13.7 ms | 17.4 ms |
+| Grand Nixon | 13.0 ms | 17.6 ms |
+
+The means are all under 16.7 ms now; p95 is still about 16.4-17.6 ms.
+
 ## Next steps, in order
 
 1. ~~Fix the worker's deadlock~~ and ~~gate it~~ (done, above).
 2. ~~A static-pushbuffer decode cache~~: built as the fixed vertex cache (docs/VERTEX_CACHE.md).
    Exact (verify mode: 0 mismatches over 2.6M hits), but gate fvc_ab_01 FAILED (median 0.986;
-   Funeral Home 0.939, Lucky's Bar 0.967, Chop Shop and Grand Nixon flat). Opt-in only.
-   Next on this line: GPU-resident cached geometry, so a hit skips the renderer's copy and upload.
-3. **GPU-side fixed-function preparation**, so the GPU does fetch and skinning (up to about
-   19% of the decode thread). This is a renderer and framework change with exactness tests.
-4. **Fewer worker sync waits.** Grand Nixon has about 280k `unstable` waits per run.
-5. **Count unhandled methods in bulk** inside `register_span` (about 2%, exact).
-6. **Pacing:** once the tail fits in 16.7 ms, add a 60 Hz present cap.
+   Funeral Home 0.939, Lucky's Bar 0.967, Chop Shop and Grand Nixon flat).
+   Then the shared form and a program vertex cache (78z): hits hand their cached vertices to
+   the render worker by reference. Gate fvc_ab_02 PASSED (median 0.927, every mission faster,
+   p95 0.927); now the default.
+3. **Method dispatch** is now the largest decode cost (about 25%: `nv2a_pb_exec_method`,
+   `pb_consume_inner`, `nv2a_pb_scan`; profile `fvp1_04` with the cache on).
+4. **GPU-side skinning** (about 7% of the decode thread on cache hits). The CPU still needs
+   w for the exact rejection check, so this needs a new idea, not just moving the code.
+5. **Fewer worker sync waits.** Grand Nixon has about 280k `unstable` waits per run.
+6. **Count unhandled methods in bulk** inside `register_span` (about 2%, exact).
+7. **Pacing:** once the tail fits in 16.7 ms, add a 60 Hz present cap.

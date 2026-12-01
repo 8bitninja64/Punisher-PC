@@ -30,6 +30,9 @@ extern "C" void xbox_FramebufferWindowStart(){}
 extern "C" void nv2a_backend_register_with_present_sync(const Nv2aBackend *b,void(*s)()){backend=b;sync_gpu=s;}
 extern "C" void nv2a_backend_register_execution_callbacks(void(*)(),void(*)(),uint32_t(*)(int)){}
 extern "C" void nv2a_backend_register_fixed_callback(int(*)(const Nv2aSurface*,const Nv2aBatch*,const Nv2aFixedBatch*),uint32_t){}
+extern "C" void nv2a_backend_register_fixed_shared(int){}
+extern "C" void nv2a_fixed_retain(void*){}
+extern "C" void nv2a_fixed_release(void*){}
 extern "C" void nv2a_backend_register_program_callback(int(*)(const Nv2aSurface*,const Nv2aBatch*,const Nv2aProgramBatch*)){}
 extern "C" void nv2a_backend_register_compact_program_callback(int(*)(const Nv2aSurface*,const Nv2aBatch*,const Nv2aProgramBatch*)){}
 extern "C" int nv2a_backend_decode_texture(const Nv2aTexture *t,uint32_t *out){

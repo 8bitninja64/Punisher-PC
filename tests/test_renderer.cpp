@@ -47,6 +47,9 @@ extern "C" int nv2a_backend_decode_texture(const Nv2aTexture *t,uint32_t *out){
 }
 static int (*fixed_draw)(const Nv2aSurface*,const Nv2aBatch*,const Nv2aFixedBatch*);
 extern "C" void nv2a_backend_register_fixed_callback(int (*draw)(const Nv2aSurface*,const Nv2aBatch*,const Nv2aFixedBatch*),uint32_t){fixed_draw=draw;}
+extern "C" void nv2a_backend_register_fixed_shared(int){}
+extern "C" void nv2a_fixed_retain(void*){}
+extern "C" void nv2a_fixed_release(void*){}
 static int failures;
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x);++failures;}}while(0)
 static uint32_t pixel(unsigned x,unsigned y){return reinterpret_cast<uint32_t *>(memory.data()+0x10000)[y*64+x];}

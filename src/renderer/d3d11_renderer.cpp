@@ -1924,7 +1924,12 @@ i.v2=float4(raw.uv,0,1);uint stateBase=i.state*192;
             const float *state=&fixed.constants[0][0];indexed_states.insert(indexed_states.end(),state,state+68*4);
         }
         uint32_t state_index=uint32_t(indexed_states.size()/(68*4)-1),base=uint32_t(owned_inputs.size()/36);
-        const float *first=&fixed.inputs[0][0][0];owned_inputs.insert(owned_inputs.end(),first,first+size_t(fixed.vertex_count)*36);
+        if(fixed.inputs){const float *first=&fixed.inputs[0][0][0];owned_inputs.insert(owned_inputs.end(),first,first+size_t(fixed.vertex_count)*36);}
+        else{ // shared form (docs/VERTEX_CACHE.md): cached static lanes, this draw's position and w
+            const float *first=&fixed.shared_inputs[0][0][0];owned_inputs.insert(owned_inputs.end(),first,first+size_t(fixed.vertex_count)*36);
+            for(unsigned v=0;v<fixed.vertex_count;++v){float *dst=&owned_inputs[(base+v)*36];
+                std::memcpy(dst,fixed.prepared[v],16);dst[11]=fixed.prepared[v][4];}
+        }
         // flags.y is unused by the original fixed shader. Mutate ONLY owned data.
         for(unsigned v=0;v<fixed.vertex_count;++v)std::memcpy(&owned_inputs[(base+v)*36+33],&state_index,4);
         append_indices(base,fixed.indices,fixed.count);
@@ -1935,8 +1940,24 @@ i.v2=float4(raw.uv,0,1);uint stateBase=i.state*192;
         ++fixed_draws;fixed_vertices+=fixed.vertex_count;indexed_fixed_appends+=appended;return true;
     }
 
-    bool draw_fixed(const Nv2aSurface &s,const Nv2aBatch &b,const Nv2aFixedBatch &fixed) {
-        if(!fixed.count||fixed.count%3||fixed.count>65532||!fixed.constants||!fixed.inputs)return false;
+    std::vector<float> shared_assembled;
+    // The shared form's lanes as one input array (docs/VERTEX_CACHE.md).
+    const float (*assemble_shared(const Nv2aFixedBatch &fixed))[9][4] {
+        shared_assembled.resize(size_t(fixed.vertex_count)*36);
+        std::memcpy(shared_assembled.data(),fixed.shared_inputs,size_t(fixed.vertex_count)*144);
+        for(unsigned v=0;v<fixed.vertex_count;++v){float *dst=&shared_assembled[size_t(v)*36];
+            std::memcpy(dst,fixed.prepared[v],16);dst[11]=fixed.prepared[v][4];}
+        return reinterpret_cast<const float (*)[9][4]>(shared_assembled.data());
+    }
+    bool draw_fixed(const Nv2aSurface &s,const Nv2aBatch &b,const Nv2aFixedBatch &given) {
+        const bool shared=given.shared_inputs&&given.prepared&&given.indices;
+        if(!given.inputs&&!shared)return false;
+        Nv2aFixedBatch fixed=given;
+        if(shared&&given.inputs){ // verify mode: the shared form must equal the full path's inputs
+            if(std::memcmp(assemble_shared(given),given.inputs,size_t(given.vertex_count)*144))stop("fixed vertex cache: shared inputs differ");
+            fixed.shared_inputs=nullptr;fixed.prepared=nullptr;
+        }else if(shared&&!indexed_fixed_enabled)fixed.inputs=assemble_shared(given);
+        if(!fixed.count||fixed.count%3||fixed.count>65532||!fixed.constants)return false;
         if(fixed.indices&&(!fixed.vertex_count||fixed.vertex_count>65536))return false;
         if(fixed.indices)for(unsigned i=0;i<fixed.count;++i)if(fixed.indices[i]>=fixed.vertex_count)return false;
         auto &program=indexed_fixed_enabled?indexed_fixed_program:fixed_program;
@@ -2378,6 +2399,8 @@ void worker_execute(render_worker::Item &it) {
             }
         }
         bool drawn=it.kind==Program?get().draw_program(it.s,it.b,it.p):get().draw_fixed(it.s,it.b,it.f);
+        if(it.kind==Fixed&&it.f.owner){nv2a_fixed_release(it.f.owner);it.f.owner=nullptr;} // w_fixed's reference
+        if(it.kind==Program&&it.p.owner){nv2a_fixed_release(it.p.owner);it.p.owner=nullptr;} // w_program's
         it.result=drawn?1:0;
         if(it.expect==1&&!drawn)stop("render worker: a predicted draw was rejected");
         break;}
@@ -2526,7 +2549,8 @@ int w_program(const Nv2aSurface *s,const Nv2aBatch *b,const Nv2aProgramBatch *p)
     else if(raw.compact_inputs){if(!worker_compact_inputs||raw.inputs)return 0;}
     else if(!raw.inputs)return 0;
     if(raw.indices&&(!raw.vertex_count||raw.vertex_count>65536))return 0;
-    if(raw.indices)for(unsigned i=0;i<raw.count;++i)if(raw.indices[i]>=raw.vertex_count)return 0;
+    // An owned batch (cache hit, docs/VERTEX_CACHE.md) was built valid; draw_program checks it again.
+    if(raw.indices&&!raw.owner)for(unsigned i=0;i<raw.count;++i)if(raw.indices[i]>=raw.vertex_count)return 0;
     std::string key(reinterpret_cast<const char *>(raw.program),size_t(raw.instructions)*16);
     key.push_back(char(raw.raw_inputs?2:raw.compact_inputs?1:0));
     key.append(reinterpret_cast<const char *>(&raw.input_mask),4);
@@ -2535,12 +2559,16 @@ int w_program(const Nv2aSurface *s,const Nv2aBatch *b,const Nv2aProgramBatch *p)
     auto &it=worker_slot(render_worker::Program);it.s=*s;render_worker::copy_batch(it,*b);it.p=raw;
     const unsigned inputs=raw.indices?raw.vertex_count:raw.count,lanes=unsigned(__popcnt(raw.input_mask));
     const size_t program_bytes=size_t(raw.instructions)*16,constant_bytes=raw.constants?192*16:0,index_bytes=size_t(raw.count)*4;
-    const size_t input_bytes=raw.raw_inputs?size_t(inputs)*24:raw.compact_inputs?size_t(inputs)*lanes*16:size_t(inputs)*256;
+    // Owned (cache hit): inputs and indices are kept by reference until the draw, not copied.
+    const bool owned=raw.owner&&raw.indices;
+    const size_t input_bytes=owned?0:raw.raw_inputs?size_t(inputs)*24:raw.compact_inputs?size_t(inputs)*lanes*16:size_t(inputs)*256;
     render_worker::Layout layout;
-    size_t at_program=layout.add(program_bytes),at_constants=layout.add(constant_bytes),at_inputs=layout.add(input_bytes),at_indices=layout.add(raw.indices?index_bytes:0);
+    size_t at_program=layout.add(program_bytes),at_constants=layout.add(constant_bytes),at_inputs=layout.add(input_bytes),at_indices=layout.add(raw.indices&&!owned?index_bytes:0);
     if(it.blob.size()<layout.size)it.blob.resize(layout.size);
     put(it,at_program,raw.program,program_bytes);it.p.program=reinterpret_cast<const uint32_t *>(it.blob.data()+at_program);
     if(raw.constants){put(it,at_constants,raw.constants,constant_bytes);it.p.constants=reinterpret_cast<const float (*)[4]>(it.blob.data()+at_constants);}
+    if(owned)nv2a_fixed_retain(raw.owner);
+    else{it.p.owner=nullptr;
     const void *source=raw.raw_inputs?static_cast<const void *>(raw.raw_inputs):raw.compact_inputs?static_cast<const void *>(raw.compact_inputs):static_cast<const void *>(raw.inputs);
     put(it,at_inputs,static_cast<const unsigned char *>(source),input_bytes);
     unsigned char *inputs_copy=it.blob.data()+at_inputs;
@@ -2548,6 +2576,7 @@ int w_program(const Nv2aSurface *s,const Nv2aBatch *b,const Nv2aProgramBatch *p)
     else if(raw.compact_inputs)it.p.compact_inputs=reinterpret_cast<const float *>(inputs_copy);
     else it.p.inputs=reinterpret_cast<const float (*)[16][4]>(inputs_copy);
     if(raw.indices){put(it,at_indices,raw.indices,index_bytes);it.p.indices=reinterpret_cast<const uint32_t *>(it.blob.data()+at_indices);}
+    }
     if(known!=worker_program_status.end()){it.expect=1;
         {static unsigned every=0;it.fp[5]=0;if(worker_verify&&(++every&7)==0){RendererLock lock;get().fingerprint(*s,*b,it.fp);it.fp[5]=1;}}
         worker_queue_draw(it,*b);
@@ -2557,20 +2586,26 @@ int w_program(const Nv2aSurface *s,const Nv2aBatch *b,const Nv2aProgramBatch *p)
 }
 int w_fixed(const Nv2aSurface *s,const Nv2aBatch *b,const Nv2aFixedBatch *f) {
     const Nv2aFixedBatch &fixed=*f;
-    if(!fixed.count||fixed.count%3||fixed.count>65532||!fixed.constants||!fixed.inputs)return 0;
+    const bool shared=fixed.shared_inputs&&fixed.prepared&&fixed.indices;
+    if(!fixed.count||fixed.count%3||fixed.count>65532||!fixed.constants||(!fixed.inputs&&!shared))return 0;
     if(fixed.indices&&(!fixed.vertex_count||fixed.vertex_count>65536))return 0;
-    if(fixed.indices)for(unsigned i=0;i<fixed.count;++i)if(fixed.indices[i]>=fixed.vertex_count)return 0;
+    if(fixed.indices&&!shared)for(unsigned i=0;i<fixed.count;++i)if(fixed.indices[i]>=fixed.vertex_count)return 0; // shared: built valid; draw_fixed checks again
     if(indexed_fixed_enabled&&!fixed.indices)return 0;
     if(worker_fixed_status==0)return 0;
     auto &it=worker_slot(render_worker::Fixed);it.s=*s;render_worker::copy_batch(it,*b);it.f=fixed;
     const unsigned inputs=fixed.indices?fixed.vertex_count:fixed.count;
-    const size_t constant_bytes=NV2A_FIXED_CONSTANTS*16,input_bytes=size_t(inputs)*144,index_bytes=fixed.indices?size_t(fixed.count)*4:0;
+    // Shared form: only position and w (20 bytes a vertex) are copied; the
+    // cached lanes are read in place, kept alive by a reference until the draw.
+    const size_t constant_bytes=NV2A_FIXED_CONSTANTS*16,input_bytes=fixed.inputs?size_t(inputs)*144:0,index_bytes=fixed.indices&&!shared?size_t(fixed.count)*4:0;
+    const size_t prepared_bytes=shared?size_t(inputs)*20:0;
     render_worker::Layout layout;
-    size_t at_constants=layout.add(constant_bytes),at_inputs=layout.add(input_bytes),at_indices=layout.add(index_bytes);
+    size_t at_constants=layout.add(constant_bytes),at_inputs=layout.add(input_bytes),at_indices=layout.add(index_bytes),at_prepared=layout.add(prepared_bytes);
     if(it.blob.size()<layout.size)it.blob.resize(layout.size);
     put(it,at_constants,fixed.constants,constant_bytes);it.f.constants=reinterpret_cast<const float (*)[4]>(it.blob.data()+at_constants);
-    put(it,at_inputs,fixed.inputs,input_bytes);it.f.inputs=reinterpret_cast<const float (*)[9][4]>(it.blob.data()+at_inputs);
-    if(fixed.indices){put(it,at_indices,fixed.indices,index_bytes);it.f.indices=reinterpret_cast<const uint32_t *>(it.blob.data()+at_indices);}
+    if(fixed.inputs){put(it,at_inputs,fixed.inputs,input_bytes);it.f.inputs=reinterpret_cast<const float (*)[9][4]>(it.blob.data()+at_inputs);}
+    if(shared){put(it,at_prepared,fixed.prepared,prepared_bytes);it.f.prepared=reinterpret_cast<const float (*)[5]>(it.blob.data()+at_prepared);nv2a_fixed_retain(fixed.owner);}
+    else{it.f.shared_inputs=nullptr;it.f.prepared=nullptr;it.f.owner=nullptr;}
+    if(fixed.indices&&!shared){put(it,at_indices,fixed.indices,index_bytes);it.f.indices=reinterpret_cast<const uint32_t *>(it.blob.data()+at_indices);}
     if(worker_fixed_status==1){it.expect=1;
         {static unsigned every=0;it.fp[5]=0;if(worker_verify&&(++every&7)==0){RendererLock lock;get().fingerprint(*s,*b,it.fp);it.fp[5]=1;}}
         worker_queue_draw(it,*b);
@@ -2657,6 +2692,9 @@ extern "C" void probe_renderer_init(void) {
         indexed_fixed_enabled=trial&&trial[0]=='1';
         nv2a_backend_register_fixed_callback(render_worker_enabled?w_fixed:fixed_callback,indexed_fixed_enabled?0:256);
         std::fprintf(stderr,"[INDEXED FIXED] enabled=%d capacity=60\n",int(indexed_fixed_enabled));
+        // Fixed vertex cache hits hand over their cached lanes in place (docs/VERTEX_CACHE.md);
+        // PUNISHER_FIXED_SHARED=0 copies every lane again.
+        {const char *v=std::getenv("PUNISHER_FIXED_SHARED");nv2a_backend_register_fixed_shared(!(v&&v[0]=='0'));}
     }
     // PUNISHER_GPU_FOG=1: fogged batches stay on the resident (GPU) paths;
     // resident_geometry.hlsl applies the executor's fog_factor().

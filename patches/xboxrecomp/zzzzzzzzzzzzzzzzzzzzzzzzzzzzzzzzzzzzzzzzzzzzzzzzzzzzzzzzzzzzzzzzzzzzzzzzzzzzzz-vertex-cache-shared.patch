@@ -1,0 +1,306 @@
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -133,6 +133,11 @@
+     const float *compact_inputs;
+     uint32_t input_mask;
+     const unsigned char *raw_inputs;
++    /* Optional (fixed vertex cache, docs/VERTEX_CACHE.md): when set, the inputs
++     * and indices are immutable and stay valid while owner is retained
++     * (nv2a_fixed_retain / nv2a_fixed_release), so a renderer may keep them
++     * instead of copying. */
++    void *owner;
+ } Nv2aProgramBatch;
+ void nv2a_backend_register_program_callback(int (*draw)(const Nv2aSurface *,
+     const Nv2aBatch *, const Nv2aProgramBatch *));
+@@ -154,7 +159,19 @@
+     const uint32_t *indices;
+     uint32_t count, vertex_count;
+     float scale[4], legacy[4];
++    /* Optional shared form (fixed vertex cache, only after
++     * nv2a_backend_register_fixed_shared(1)): inputs is NULL. Lanes come from
++     * shared_inputs, except lane 0 = prepared[v][0..3] and lane 2.w =
++     * prepared[v][4]. shared_inputs is immutable and stays valid while owner is
++     * retained (nv2a_fixed_retain / nv2a_fixed_release), and so are indices;
++     * prepared is borrowed until return. */
++    const float (*shared_inputs)[9][4];
++    const float (*prepared)[5];
++    void *owner;
+ } Nv2aFixedBatch;
++void nv2a_backend_register_fixed_shared(int enabled);
++void nv2a_fixed_retain(void *owner);
++void nv2a_fixed_release(void *owner);
+ void nv2a_backend_register_fixed_callback(int (*draw)(const Nv2aSurface *,
+     const Nv2aBatch *, const Nv2aFixedBatch *), uint32_t minimum_vertices);
+ 
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -824,6 +824,9 @@
+     fixed_state_cache_enabled=trial&&trial[0]=='1';fixed_state_dirty=1;
+     s_fixed_draw=draw;s_fixed_min_vertices=minimum_vertices;
+ }
++/* The renderer reads cached static lanes in place (Nv2aFixedBatch shared form). */
++static int s_fixed_shared;
++void nv2a_backend_register_fixed_shared(int enabled) { s_fixed_shared=enabled; }
+ void nv2a_backend_register_program_callback(int (*draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *)) { s_program_draw=draw; s_program_compact=0; }
+ void nv2a_backend_register_compact_program_callback(int (*draw)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *)) { s_program_draw=draw; s_program_compact=1; }
+ void nv2a_backend_register_execution_callbacks(void (*submit)(void),
+@@ -3779,11 +3782,26 @@
+  * batch as before. PUNISHER_FIXED_VERTEX_CACHE_VERIFY=1 also runs the full
+  * path on every hit and stops on any difference. */
+ typedef struct { uint64_t at; uint32_t bytes, blob; } FvcRange;
++/* An entry's input lanes, reference counted: with the shared form the render
++ * worker reads them after the executor has moved on (and maybe evicted the
++ * entry). Never written after fvc_store. 16 bytes, then the lanes. */
++typedef struct { volatile long refs; long pad[3]; } FvcShared;
++#if defined(_MSC_VER)
++#include <intrin.h>
++#define FVC_INC(p) _InterlockedIncrement(p)
++#define FVC_DEC(p) _InterlockedDecrement(p)
++#else
++#define FVC_INC(p) __atomic_add_fetch(p,1,__ATOMIC_ACQ_REL)
++#define FVC_DEC(p) __atomic_sub_fetch(p,1,__ATOMIC_ACQ_REL)
++#endif
++void nv2a_fixed_retain(void *owner){if(owner)FVC_INC(&((FvcShared *)owner)->refs);}
++void nv2a_fixed_release(void *owner){if(owner&&FVC_DEC(&((FvcShared *)owner)->refs)==0)free(owner);}
+ typedef struct FvcEntry {
+     uint64_t hash; size_t total;
+     uint32_t n, prim, vertices, count, ranges, imm1, mismatches, cooldown;
+     VertexAttr attr[NV_VERTEX_ATTRS]; float imm1v[4];
+     uint32_t *idx, *triangles; float (*inputs)[9][4], (*positions)[4];
++    FvcShared *shared; /* owns inputs */
+     FvcRange range[8]; uint8_t *blob;
+ } FvcEntry;
+ #define FVC_SLOTS 8192u
+@@ -3807,7 +3825,15 @@
+     if(i<n)h=fvc_mix(h,s_gpu.idx[i]);
+     return h;
+ }
+-static void fvc_free(FvcEntry *e){if(!e)return;s_fvc_bytes-=e->total;free(e->idx);free(e->triangles);free(e->inputs);free(e->positions);free(e->blob);free(e);}
++static void fvc_free(FvcEntry *e){if(!e)return;s_fvc_bytes-=e->total;free(e->idx);nv2a_fixed_release(e->shared);free(e->positions);free(e->blob);free(e);}
++/* A shared block: header, inputs (16-byte padded), then the triangle list. */
++static FvcShared *fvc_shared_new(size_t input_bytes,uint32_t count,void **inputs,uint32_t **triangles) {
++    size_t padded=(input_bytes+15u)&~(size_t)15u;
++    FvcShared *s=malloc(sizeof(FvcShared)+padded+(size_t)count*4u);
++    if(!s)return NULL;
++    s->refs=1;*inputs=s+1;*triangles=(uint32_t *)((uint8_t *)(s+1)+padded);
++    return s;
++}
+ /* The candidate for this batch, proven equal in every input; NULL otherwise. */
+ static FvcEntry *fvc_lookup(uint64_t hash,uint32_t n) {
+     FvcEntry *e=s_fvc[hash&(FVC_SLOTS-1u)];
+@@ -3853,8 +3879,9 @@
+         for(unsigned i=0;i<FVC_SLOTS;++i){fvc_free(s_fvc[i]);s_fvc[i]=NULL;}++s_fvc_flushes;}
+     fvc_free(*slot);*slot=NULL;
+     if(!(e=calloc(1,sizeof *e)))return;
+-    e->idx=malloc((size_t)n*4u);e->triangles=malloc((size_t)count*4u);
+-    e->inputs=malloc((size_t)vertices*144u);e->positions=malloc((size_t)vertices*16u);e->blob=blob?malloc(blob):NULL;
++    e->idx=malloc((size_t)n*4u);
++    {void *in=NULL;e->shared=fvc_shared_new((size_t)vertices*144u,count,&in,&e->triangles);e->inputs=(float (*)[9][4])in;}
++    e->positions=malloc((size_t)vertices*16u);e->blob=blob?malloc(blob):NULL;
+     if(!e->idx||!e->triangles||!e->inputs||!e->positions||(blob&&!e->blob)){fvc_free(e);return;}
+     e->hash=hash;e->n=n;e->prim=s_gpu.prim;e->vertices=vertices;e->count=count;e->total=total;
+     memcpy(e->attr,s_gpu.attr,sizeof e->attr);e->imm1=!s_gpu.attr[1].size;memcpy(e->imm1v,s_gpu.imm_attr[1],16);
+@@ -3867,13 +3894,24 @@
+ }
+ /* The matrix-dependent part, on the entry's own inputs: same order and checks
+  * as the full loop. -1 continue, 0/1 the full loop's return value. */
+-static int fvc_prepare(FvcEntry *e,unsigned mode) {
++static int fvc_prepare(FvcEntry *e,unsigned mode,float (*prep)[5]) {
+     for(uint32_t vertex=0;vertex<e->vertices;++vertex){float (*v)[4]=e->inputs[vertex];
+-        if(!nv2a_fixed_prepare(mode,(const float *)&s_reg[0x0480/4],s_gpu.composite,e->positions[vertex],v[1],v[0],&v[2][3])){if(s_mg_flushing==1)s_mg_failed=1;return 1;}
+-        if(!batch_finite(v[0],4)||!batch_finite(&v[2][3],1))return 0;
++        /* Shared form: the entry stays immutable; position and w go to prep. */
++        float *position=prep?prep[vertex]:v[0],*w=prep?&prep[vertex][4]:&v[2][3];
++        if(!nv2a_fixed_prepare(mode,(const float *)&s_reg[0x0480/4],s_gpu.composite,e->positions[vertex],v[1],position,w)){if(s_mg_flushing==1)s_mg_failed=1;return 1;}
++        if(!batch_finite(position,4)||!batch_finite(w,1))return 0;
+     }
+     return -1;
+ }
++/* Verify: the shared form (entry lanes with prep's position and w) equals the full path's inputs. */
++static int fvc_same(const FvcEntry *e,const float (*prep)[5],const float (*inputs)[9][4],uint32_t vertices) {
++    if(e->vertices!=vertices)return 0;
++    for(uint32_t v=0;v<vertices;++v){
++        if(memcmp(prep[v],inputs[v][0],16)||memcmp(&prep[v][4],&inputs[v][2][3],4))return 0;
++        if(memcmp(e->inputs[v][1],inputs[v][1],16+12)||memcmp(e->inputs[v][3],inputs[v][3],6*16))return 0;
++    }
++    return 1;
++}
+ static void fvc_report(void) {
+     unsigned long long now=GetTickCount64();
+     if(!s_fvc_last)s_fvc_last=now;
+@@ -3935,8 +3973,11 @@
+     }
+     if(!inputs)inputs=malloc(21844u*sizeof *inputs);if(!inputs)return 0;
+     static float (*positions)[4];if(fvc&&!positions&&!(positions=malloc(21844u*sizeof *positions)))return 0;
+-    if(hit&&!s_fvc_verify){int r=fvc_prepare(hit,mode);if(r>=0)return r;
+-        batch_inputs=hit->inputs;batch_triangles_out=hit->triangles;count=hit->count;goto fvc_submit;}
++    static float (*prep)[5];FvcEntry *shared_hit=NULL;
++    if(hit&&s_fixed_shared&&!prep&&!(prep=malloc(21844u*sizeof *prep)))return 0;
++    if(hit&&!s_fvc_verify){int r=fvc_prepare(hit,mode,s_fixed_shared?prep:NULL);if(r>=0)return r;
++        if(s_fixed_shared)shared_hit=hit;else batch_inputs=hit->inputs;
++        batch_triangles_out=hit->triangles;count=hit->count;goto fvc_submit;}
+     {int outcome=-1;uint32_t lo=UINT32_MAX,hi=0;
+     /* Attribute selection is immutable within a batch; the fast form hoists it. */
+     const int fast_attrs=decode_mode()!=0;
+@@ -3962,9 +4003,11 @@
+         memset(v[8],0,16);memcpy(v[8],&flags,4);
+     }
+     if(hit){ /* verify mode: the cached form must give the same outcome and inputs */
+-        int expect=fvc_prepare(hit,mode);
++        int expect=fvc_prepare(hit,mode,s_fixed_shared?prep:NULL);
+         if(expect!=outcome)decode_mismatch("fixed vertex cache outcome");
+-        if(outcome<0&&(hit->vertices!=vertices||memcmp(hit->inputs,inputs,(size_t)vertices*144u)))decode_mismatch("fixed vertex cache inputs");
++        if(outcome<0&&(s_fixed_shared?!fvc_same(hit,(const float (*)[5])prep,(const float (*)[9][4])inputs,vertices)
++                                      :(hit->vertices!=vertices||memcmp(hit->inputs,inputs,(size_t)vertices*144u))))decode_mismatch("fixed vertex cache inputs");
++        if(s_fixed_shared)shared_hit=hit; /* also hand over the shared form; the renderer compares */
+     }
+     if(outcome>=0)return outcome;
+     count=batch_triangles(stream,n,triangles);
+@@ -3977,6 +4020,10 @@
+ fvc_submit:
+     memset(&raw,0,sizeof raw);raw.constants=(const float (*)[4])constants;
+     raw.inputs=(const float (*)[9][4])batch_inputs;raw.count=count;raw.indices=batch_triangles_out;raw.vertex_count=vertices;
++    /* Shared form: static lanes in place, only position and w per vertex. In
++     * verify mode inputs stays set too, and the renderer checks they agree. */
++    if(shared_hit){raw.shared_inputs=(const float (*)[9][4])shared_hit->inputs;raw.prepared=(const float (*)[5])prep;raw.owner=shared_hit->shared;
++        raw.indices=shared_hit->triangles;} /* kept by reference too (equal to the full path's in verify mode) */
+     raw.scale[0]=raw.scale[1]=1;raw.scale[2]=constants[4][2];
+     if(near_clip_enabled<0){const char *option=getenv("RECOMP_CLIP_NEAR_Z");near_clip_enabled=!(option&&option[0]=='0');}
+     raw.scale[3]=(float)near_clip_enabled;raw.legacy[0]=raw.legacy[1]=1;
+@@ -4023,6 +4070,89 @@
+     }
+ }
+ 
++/* Program vertex cache (with PUNISHER_FIXED_VERTEX_CACHE, docs/VERTEX_CACHE.md).
++ * The programmable path's inputs are raw attributes, so a proven hit reuses
++ * the whole input array and triangle list; nothing is fetched or expanded.
++ * Same proof as the fixed cache: layout, index list, the immediate values the
++ * used lanes read, and every guest byte range the fetch reads (memcmp). The
++ * inputs and triangles live in a shared block the renderer may keep. */
++typedef struct PvcEntry {
++    uint64_t hash; size_t total;
++    uint32_t n, prim, vertices, count, ranges, used, form, mismatches, cooldown;
++    size_t input_bytes;
++    VertexAttr attr[NV_VERTEX_ATTRS]; float imm[NV_VERTEX_ATTRS][4];
++    uint32_t *idx, *triangles; FvcShared *shared; unsigned char *inputs;
++    FvcRange range[8]; uint8_t *blob;
++} PvcEntry;
++#define PVC_SLOTS 16384u
++static PvcEntry *s_pvc[PVC_SLOTS];
++static uint64_t s_pvc_seen[PVC_SLOTS]; /* build on a key's second sighting: one-off draws cost no copy */
++static size_t s_pvc_bytes;
++static unsigned long long s_pvc_hits,s_pvc_misses,s_pvc_builds,s_pvc_stale,s_pvc_flushes,s_pvc_verified,s_pvc_last;
++static void pvc_free(PvcEntry *e){if(!e)return;s_pvc_bytes-=e->total;free(e->idx);nv2a_fixed_release(e->shared);free(e->blob);free(e);}
++static PvcEntry *pvc_lookup(uint64_t hash,uint32_t n,uint32_t used,uint32_t form) {
++    PvcEntry *e=s_pvc[hash&(PVC_SLOTS-1u)];
++    const uint8_t *mem=(const uint8_t *)xbox_GetMemoryOffset();
++    if(!e||e->hash!=hash||e->n!=n||e->prim!=s_gpu.prim||e->used!=used||e->form!=form||s_gpu.inline_active)return NULL;
++    if(memcmp(e->attr,s_gpu.attr,sizeof e->attr)||memcmp(e->idx,s_gpu.idx,(size_t)n*4u))return NULL;
++    for(unsigned a=0;a<NV_VERTEX_ATTRS;++a)
++        if((used>>a&1u)&&!s_gpu.attr[a].size&&memcmp(e->imm[a],s_gpu.imm_attr[a],16))return NULL;
++    if(e->cooldown){--e->cooldown;return NULL;}
++    for(uint32_t r=0;r<e->ranges;++r)
++        if(memcmp(e->blob+e->range[r].blob,mem+e->range[r].at,e->range[r].bytes)){
++            ++s_pvc_stale;if(++e->mismatches>=3)e->cooldown=64;
++            return NULL;}
++    e->mismatches=0;
++    return e;
++}
++/* raw_snapshot7's reads for indices lo..hi: attributes 0..2 (12, 4 and 8 bytes)
++ * when the attribute has an offset. 0 when not provable. */
++static uint32_t pvc_raw_ranges(uint32_t lo,uint32_t hi,FvcRange *out) {
++    static const unsigned sizes[3]={12,4,8};uint32_t count=0;
++    for(unsigned attr=0;attr<3;++attr){const VertexAttr *a=&s_gpu.attr[attr];
++        if(!a->offset)continue;
++        uint64_t at=(uint64_t)a->offset+(uint64_t)lo*a->stride,bytes=(uint64_t)(hi-lo)*a->stride+sizes[attr];
++        if(bytes>(1u<<22)||!guest_span_ok(at,(uint32_t)bytes))return 0;
++        out[count].at=at;out[count].bytes=(uint32_t)bytes;++count;
++    }
++    return count?count:0xFFFFFFFFu;
++}
++static void pvc_store(uint64_t hash,uint32_t n,uint32_t used,uint32_t form,uint32_t vertices,uint32_t count,
++                      const void *inputs,size_t input_bytes,const uint32_t *triangles,const FvcRange *ranges,uint32_t range_count) {
++    const uint8_t *mem=(const uint8_t *)xbox_GetMemoryOffset();
++    PvcEntry **slot=&s_pvc[hash&(PVC_SLOTS-1u)],*e;
++    size_t blob=0,total;
++    if(!(*slot&&(*slot)->hash==hash)&&s_pvc_seen[hash&(PVC_SLOTS-1u)]!=hash){s_pvc_seen[hash&(PVC_SLOTS-1u)]=hash;return;}
++    if(range_count==0xFFFFFFFFu)range_count=0;
++    for(uint32_t r=0;r<range_count;++r)blob+=ranges[r].bytes;
++    total=sizeof *e+(size_t)n*4u+(size_t)count*4u+input_bytes+blob;
++    if(s_pvc_bytes+total>s_fvc_budget){
++        for(unsigned i=0;i<PVC_SLOTS;++i){pvc_free(s_pvc[i]);s_pvc[i]=NULL;}++s_pvc_flushes;}
++    pvc_free(*slot);*slot=NULL;
++    if(!(e=calloc(1,sizeof *e)))return;
++    e->idx=malloc((size_t)n*4u);
++    {void *in=NULL;e->shared=fvc_shared_new(input_bytes,count,&in,&e->triangles);e->inputs=in;}
++    e->blob=blob?malloc(blob):NULL;
++    if(!e->idx||!e->shared||(blob&&!e->blob)){pvc_free(e);return;}
++    e->hash=hash;e->n=n;e->prim=s_gpu.prim;e->used=used;e->form=form;e->vertices=vertices;e->count=count;
++    e->input_bytes=input_bytes;e->total=total;
++    memcpy(e->attr,s_gpu.attr,sizeof e->attr);
++    for(unsigned a=0;a<NV_VERTEX_ATTRS;++a)if((used>>a&1u)&&!s_gpu.attr[a].size)memcpy(e->imm[a],s_gpu.imm_attr[a],16);
++    memcpy(e->idx,s_gpu.idx,(size_t)n*4u);memcpy(e->triangles,triangles,(size_t)count*4u);memcpy(e->inputs,inputs,input_bytes);
++    for(uint32_t r=0,at=0;r<range_count;++r){e->range[r]=ranges[r];e->range[r].blob=at;
++        memcpy(e->blob+at,mem+ranges[r].at,ranges[r].bytes);at+=ranges[r].bytes;}
++    e->ranges=range_count;
++    s_pvc_bytes+=total;*slot=e;++s_pvc_builds;
++}
++static void pvc_report(void) {
++    unsigned long long now=GetTickCount64();
++    if(!s_pvc_last)s_pvc_last=now;
++    if(now-s_pvc_last<5000)return;
++    s_pvc_last=now;
++    fprintf(stderr,"[PROGRAM VERTEX CACHE] hits=%llu misses=%llu builds=%llu stale=%llu flushes=%llu verified=%llu bytes=%zuMB\n",
++            s_pvc_hits,s_pvc_misses,s_pvc_builds,s_pvc_stale,s_pvc_flushes,s_pvc_verified,s_pvc_bytes>>20);
++}
++
+ static int try_program_backend(void) {
+     static float (*inputs)[16][4];
+     static uint32_t stream[21844],triangles[65532];
+@@ -4058,6 +4188,15 @@
+         &&s_gpu.attr[0].type==2&&s_gpu.attr[0].size==3&&s_gpu.attr[0].stride
+         &&s_gpu.attr[1].type==0&&s_gpu.attr[1].size==4&&s_gpu.attr[1].stride
+         &&s_gpu.attr[2].type==2&&s_gpu.attr[2].size==2&&s_gpu.attr[2].stride;
++    const uint32_t pvc_form=use_raw?1u:0u;
++    const size_t pvc_stride=use_raw?24u:(size_t)attribute_count*16u;
++    PvcEntry *phit=NULL;uint64_t pvc_hash=0;uint32_t lo=UINT32_MAX,hi=0;
++    const void *input_src=inputs;const uint32_t *triangle_src=triangles;void *owner=NULL;
++    const int pvc=compact&&fvc_enabled()&&decode_mode()==1&&s_decode_level>=2&&!s_gpu.inline_active;
++    if(pvc){pvc_hash=fvc_mix(fvc_key(n),0x5052000000000000ull|((uint64_t)pvc_form<<32)|used_inputs);
++        phit=pvc_lookup(pvc_hash,n,used_inputs,pvc_form);if(phit)++s_pvc_hits;else ++s_pvc_misses;pvc_report();}
++    if(phit&&!s_fvc_verify){vertices=phit->vertices;count=phit->count;
++        input_src=phit->inputs;triangle_src=phit->triangles;owner=phit->shared;goto pvc_submit;}
+     /* Fast form: a slot is valid only when tagged with this batch's epoch,
+      * instead of clearing every slot per draw. Same first-occurrence order. */
+     const int tagged=decode_mode()!=0;
+@@ -4087,6 +4226,7 @@
+             }
+         }
+         cache_index[hash]=index;cache_slot[hash]=vertices;stream[i]=vertices++;
++        if(index<lo)lo=index;if(index>hi)hi=index;
+     }
+     if(s_decode_mode==2){ /* reference de-duplication, without fetching */
+         uint32_t ref_index[4096],ref_slot[4096],ref_vertices=0;memset(ref_slot,0xFF,sizeof ref_slot);
+@@ -4097,10 +4237,19 @@
+         if(ref_vertices!=vertices)decode_mismatch("program vertex count");
+     }
+     count=batch_triangles(stream,n,triangles);
++    if(phit){ /* verify mode: the entry must equal what the full path built */
++        if(phit->vertices!=vertices||phit->count!=count||memcmp(phit->inputs,inputs,(size_t)vertices*pvc_stride)
++           ||memcmp(phit->triangles,triangles,(size_t)count*4u))decode_mismatch("program vertex cache");
++        ++s_pvc_verified;input_src=phit->inputs;triangle_src=phit->triangles;owner=phit->shared;
++    }else if(pvc&&vertices){FvcRange ranges[8];
++        uint32_t range_count=use_raw?pvc_raw_ranges(lo,hi,ranges):fvc_ranges(lane_readers,attribute_count,lo,hi,ranges);
++        if(range_count)pvc_store(pvc_hash,n,used_inputs,pvc_form,vertices,count,inputs,(size_t)vertices*pvc_stride,triangles,ranges,range_count);}
++pvc_submit:
+     memset(&raw,0,sizeof raw);raw.program=&program[0][0];raw.instructions=instructions;
+-    raw.constants=(const float (*)[4])constants;raw.inputs=(const float (*)[16][4])inputs;raw.count=count;raw.indices=triangles;raw.vertex_count=vertices;
+-    if(compact){raw.inputs=NULL;raw.compact_inputs=(const float *)inputs;raw.input_mask=used_inputs?used_inputs:1;}
+-    if(use_raw){raw.raw_inputs=(const unsigned char *)inputs;raw.compact_inputs=NULL;}
++    raw.constants=(const float (*)[4])constants;raw.inputs=(const float (*)[16][4])input_src;raw.count=count;raw.indices=triangle_src;raw.vertex_count=vertices;
++    if(compact){raw.inputs=NULL;raw.compact_inputs=(const float *)input_src;raw.input_mask=used_inputs?used_inputs:1;}
++    if(use_raw){raw.raw_inputs=(const unsigned char *)input_src;raw.compact_inputs=NULL;}
++    raw.owner=owner;
+     raw.scale[0]=s_gpu.aa_sx;raw.scale[1]=s_gpu.aa_sy;raw.scale[2]=constants[59][2];
+     if(near_clip_enabled<0){const char *near_option=getenv("RECOMP_CLIP_NEAR_Z");near_clip_enabled=!(near_option&&near_option[0]=='0');}
+     raw.scale[3]=(float)near_clip_enabled;

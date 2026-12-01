@@ -53,6 +53,9 @@ void nv2a_backend_register_execution_callbacks(void (*s)(void), void (*f)(void),
 void nv2a_backend_register_program_callback(int (*)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *)) {}
 void nv2a_backend_register_compact_program_callback(int (*)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aProgramBatch *)) {}
 void nv2a_backend_register_fixed_callback(int (*)(const Nv2aSurface *, const Nv2aBatch *, const Nv2aFixedBatch *), uint32_t) {}
+void nv2a_backend_register_fixed_shared(int) {}
+void nv2a_fixed_retain(void *) {}
+void nv2a_fixed_release(void *) {}
 #ifdef REPLAY_D3D11
 void *xbox_QueryContiguousAliases(void **, void **, size_t *) { return nullptr; }
 void xbox_FramebufferWindowStart(void) {}
