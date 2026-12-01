@@ -1,13 +1,41 @@
-# The Punisher (2005): Xbox native recompilation research
+# The Punisher (2005) UNCENSORED: native PC port for Windows and Linux
 
-Goal: a faithful native Windows port of the original Xbox release, verified uncensored restoration enabled by default, then native Linux/SteamOS. This is a development build; the full campaign and uncensored restoration are not yet validated.
+The Xbox version of The Punisher, statically recompiled to run natively on Windows and Linux,
+**uncensored by default**. The retail game turns its most brutal interrogation kills black and
+white, cuts the camera away from the victim and strips out blood. This port restores all of it.
+It also runs at a locked 60 fps in native 16:9.
 
-XboxRecomp supplies the native runtime; the project D3D11 renderer reuses verified XboxXBERecomp shader generation. The native build plays from the main menu through gameplay. As of 2026-11-27, measured in the verified section-2 checkpoint (quiet same-executable A/B runs):
-- about 76 fps in the paused checkpoint;
-- about 55-57 fps in scripted active gameplay;
-- a 120 s sustained look/move/fire run completed cleanly.
+## Uncensored by default
 
-The engine uses a variable timestep, so frame rates above 60 are timed correctly. Full mission/campaign play is not yet verified by a person. See [progress](docs/PROGRESS.md), [build instructions](docs/BUILD_INSTRUCTIONS.md) and [test matrix](docs/TEST_MATRIX.md).
+- **Full-colour kills.** No black-and-white filter on interrogation and environmental kills. This
+  uses the game's own censorship flag, which also switches the colour-only kill effects back on:
+  blood hits and the turret, gate, toilet, jeep, forklift and casket kills.
+- **The camera stays on the kill.** Retail cuts away to a camera that frames Frank's head while
+  the victim drops out of shot. All 58 of those cuts are removed. Confirmed in play at the Chop
+  Shop grinder.
+- **Blood restored:**
+  - the punch and face-smash interrogation blood listed by the historical Xbox "Punisher
+    Uncensored Patch" v2.0, rebuilt from blood data the retail tables already define but switch off;
+  - blood deaths on the six rail kills and the piano-lid hit, from the PC gore patch.
+- **Nothing invented.** Every change is backed by the game's own data or the historical patches
+  ([details and sources](docs/UNCENSORED_DEFAULT.md)). The uncensored tables are built from your
+  own disc; no third-party patch files are needed.
+- **One switch.** Turn it off in game with F1 → Uncensored (or U), or start with `--retail` for
+  the original censored game.
+
+Not every kill in the game has been watched yet; please report one that still looks censored.
+
+## Status
+
+- Plays from the main menu through gameplay; all 16 missions load and play.
+- Locked 60 fps by default, with 120 fps or uncapped in the F1 menu (docs/LOCKED_60.md).
+- Same features and settings on Windows and Linux.
+- Not yet played through end to end by a person.
+
+This is a static recompilation. XboxRecomp supplies the native runtime, and the project's D3D11
+renderer reuses verified XboxXBERecomp shader generation; Linux runs the same renderer through
+DXVK. See [progress](docs/PROGRESS.md), [build instructions](docs/BUILD_INSTRUCTIONS.md) and
+[test matrix](docs/TEST_MATRIX.md).
 
 ## Playing from a release package
 
@@ -67,7 +95,8 @@ Defaults: what the launcher turns on, and how to turn it off.
 
 | Feature | Rollback | Details |
 |---|---|---|
-| Uncensored (full-colour environmental kills, restored blood tables) | `--retail` | docs/UNCENSORED_DEFAULT.md |
+| Uncensored (full-colour kills, kill camera stays on the victim, restored blood) | `--retail`, or F1 then U in game | docs/UNCENSORED_DEFAULT.md |
+| Locked 60 fps (F1 → Graphics → Frame rate: 60 / 120 / uncapped) | `--fps-cap 0` | docs/LOCKED_60.md |
 | Native 16:9, the game's own anamorphic widescreen projection | `--aspect-4x3`, or F1 then W in game | docs/WIDESCREEN.md |
 | GPU frame hand-off to the window | `--cpu-present` | docs/GPU_PRESENT.md |
 | Asynchronous GPU completion | `--sync-semaphore` / `--sync-fence` | docs/ASYNC_SEMAPHORE.md |
