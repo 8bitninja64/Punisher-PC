@@ -356,6 +356,7 @@ def main():
     parser.add_argument('--general-pixel-shader', action='store_true', help='Rollback: draw every state with the general combiner pixel shader instead of specialised variants')
     parser.add_argument('--no-upload-ring', action='store_true', help='Rollback: a DISCARD map for every geometry upload instead of appending to rings')
     parser.add_argument('--no-shader-cache', action='store_true', help='Rollback: compile every shader at each start instead of reusing the cached bytecode')
+    parser.add_argument('--fps-cap', type=int, default=60, help='Frame-rate limit on the game thread (default 60: a locked 60 fps); 0 runs uncapped')
     parser.add_argument('--guest-vsync', action='store_true', help="Rollback: keep the game's own vsync switch on (its per-frame GPU wait); off is the default since the 2026-11-29 freeze-route playtest")
     parser.add_argument('--guest-vsync-off', action='store_true', help="The default (kept for compatibility): hold the game's own vsync switch off, with the RunPushBuffer return guard; see docs/GUEST_VSYNC.md")
     parser.add_argument('--single-submit', action='store_true', help='Rollback: D3D11 submission on the decode thread instead of its own thread')
@@ -500,6 +501,10 @@ def main():
         raise ValueError('--guest-vsync-off needs the runpb-return guard (framework patch, not --no-runpb-guard)')
     if not args.guest_vsync and guarded and guest_vsync_off_capability(receipt):
         env['PUNISHER_GUEST_VSYNC'] = '0'
+    # Locked frame rate: the game thread's frame limiter (src/patches/shared_hooks.inc,
+    # docs/LOCKED_60.md). --fps-cap 0 runs uncapped.
+    if args.fps_cap:
+        env['PUNISHER_FRAME_CAP'] = str(args.fps_cap)
     if not args.aspect_4x3 and widescreen_capability(receipt):
         env['PUNISHER_WIDESCREEN'] = '1'
         env['RECOMP_DISPLAY_ASPECT'] = '16:9'

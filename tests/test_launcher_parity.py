@@ -44,7 +44,7 @@ class LauncherParity(unittest.TestCase):
             'no_raw_program', 'sync_semaphore', 'sync_fence', 'single_submit', 'cpu_fog', 'no_upload_ring',
             'eager_swizzled_readback', 'general_pixel_shader', 'no_render_worker', 'no_vertex_cache', 'word_dispatch', 'no_shader_cache', 'decode_level1',
             'aspect_4x3', 'guest_vsync', 'guest_vsync_off', 'no_runpb_guard', 'no_draw_merge',
-            'decode_reference', 'serial_pfb', 'gdi_present', 'cpu_present')}, render_scale=None)
+            'decode_reference', 'serial_pfb', 'gdi_present', 'cpu_present')}, render_scale=None, fps_cap=60)
         saved, lin.DXVK_D3D11 = lin.DXVK_D3D11, Path(__file__)  # as on a Linux build with DXVK
         try:
             linux = lin.play_environment({}, ROOT / 'private/play/saves', 1, False)

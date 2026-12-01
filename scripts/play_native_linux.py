@@ -151,6 +151,9 @@ def game_defaults(args):
     if not args.aspect_4x3:
         env['PUNISHER_WIDESCREEN'] = '1'
         env['RECOMP_DISPLAY_ASPECT'] = '16:9'
+    fps_cap = getattr(args, 'fps_cap', 60)
+    if fps_cap:   # as Windows: the game thread's frame limiter (docs/LOCKED_60.md)
+        env['PUNISHER_FRAME_CAP'] = str(fps_cap)
     return env
 
 
@@ -204,6 +207,7 @@ def main():
     parser.add_argument('--legacy-audio', action='store_true', help='Explicit diagnostic control: the older audio bypass')
     # Rollbacks, named as in scripts/play_native.py.
     parser.add_argument('--aspect-4x3', action='store_true', help='Rollback: the original 4:3 projection and display')
+    parser.add_argument('--fps-cap', type=int, default=60, help='Frame-rate limit on the game thread (default 60); 0 runs uncapped')
     parser.add_argument('--guest-vsync', action='store_true', help="Rollback: keep the game's own per-frame vsync wait")
     parser.add_argument('--guest-vsync-off', action='store_true', help='Compatibility: the default already turns the switch off')
     parser.add_argument('--no-runpb-guard', action='store_true', help='Rollback: no RunPushBuffer return guard/fixup throttle (also keeps the vsync wait)')

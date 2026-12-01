@@ -150,6 +150,33 @@ Gate pbr_ab_01 (declared before running, 32 runs) PASSED:
 Median 0.932, p95 median 0.908, every run 900 frames and 0 faults. Default on both platforms; `--word-dispatch` is the rollback.
 `nv2a_pb_exec_method`'s self time on the decode thread fell from 12.9% to 4.6%. **Every mission's p95 is now under 16.7 ms.**
 
+## Locked 60: the frame limiter (default, cap_01)
+
+With every mission's p95 under 16.7 ms, a frame limiter makes the rate even. `PUNISHER_FRAME_CAP=<fps>`
+(src/patches/shared_hooks.inc, shared by both hosts) waits on the game thread at the top of the end-of-frame
+function (sub_00194970, once per game frame) until a deadline one period after the previous one. Most of the wait
+is a high-resolution timer sleep; the last 0.7 ms is spun. A late frame moves the next deadline to now + period, so
+frames never burst to catch up. The engine's variable timestep sees an even 16.67 ms, and a late frame simply has a
+longer step: there is no drop to 30 as a vsync wait would give. The launcher passes `--fps-cap 60` by default
+(`--fps-cap 0` runs uncapped, any other value sets that rate).
+
+Pacing in active play (cap_01, harness without the mid-measurement screenshot, 900 frames, one run each):
+
+| Mission | Uncapped mean / SD | Capped mean / SD | Capped within 1 ms of 16.67 | Capped over 17.7 ms | Capped max |
+|---|---|---|---|---|---|
+| Chop Shop | 10.58 / 1.45 ms | 16.67 / 0.55 ms | 99.1% | 0.4% | 28.5 ms |
+| Lucky's Bar | 11.88 / 1.50 | 16.67 / 0.52 | 99.4% | 0.3% | 26.9 |
+| Funeral Home | 12.44 / 1.62 | 16.68 / 0.29 | 98.7% | 0.9% | 21.5 |
+| Grand Nixon | 10.93 / 1.91 | 16.67 / 0.40 | 98.8% | 0.6% | 22.8 |
+
+Notes:
+- The levels harness takes a screenshot 8 s into the measurement; the frame dump writes a BMP on every flip while
+  its trigger exists, which made ~15 frames run 22-35 ms. That is the harness, not the game
+  (`cap_01/levels_noshot.sh` leaves it out).
+- `levels_01/play_env.json` is generated with `--fps-cap 0`, so speed gates still measure throughput.
+- On a fixed-refresh display that is not a multiple of 60 Hz (this laptop's panel is about 232 Hz), each frame is
+  shown for 3 or 4 refreshes; a 60/120/240 Hz mode or G-Sync/FreeSync shows it evenly.
+
 ## Next steps, in order
 
 1. ~~Fix the worker's deadlock~~ and ~~gate it~~ (done, above).
@@ -166,4 +193,4 @@ Median 0.932, p95 median 0.908, every run 900 frames and 0 faults. Default on bo
    w for the exact rejection check, so this needs a new idea, not just moving the code.
 5. **Fewer worker sync waits.** Grand Nixon has about 280k `unstable` waits per run.
 6. **Count unhandled methods in bulk** inside `register_span` (about 2%, exact).
-7. **Pacing:** once the tail fits in 16.7 ms, add a 60 Hz present cap.
+7. ~~Pacing~~: the 60 fps frame limiter is the default (above). What is left is the rare hitch (0.3-0.9% of frames over 17.7 ms).

@@ -121,10 +121,89 @@ extern void punisher_unlock_all_note_done(void);
 static int unlock_all_state = -1;   /* -1 unread, 0 off, 1 armed */
 static char unlock_all_trigger[512];
 static unsigned unlock_all_poll;
+
+/* ------------------------------------------------------------------------
+ * PUNISHER_FRAME_CAP=<fps> (0 or unset: off): a frame limiter on the game
+ * thread, at the top of the end-of-frame function (once per game frame).
+ * Each frame waits for its deadline, one period after the previous one; a late
+ * frame moves the next deadline to now + period rather than letting frames
+ * catch up in a burst. The engine's variable timestep (minimum 1/120 s) sees
+ * an even period, so motion is even, and a frame that runs late simply has a
+ * longer step -- no halving to 30 as a vsync wait would give. Most of the wait
+ * is slept on a high-resolution timer; the last 0.7 ms is spun for accuracy.
+ * ------------------------------------------------------------------------ */
+#if defined(_WIN32)
+#include <windows.h>
+static int64_t cap_now_ns(void)
+{
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (int64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+}
+static void cap_sleep_ns(int64_t ns)
+{
+    static HANDLE timer;
+    LARGE_INTEGER due;
+    if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    if (!timer) timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+    if (!timer) { Sleep((DWORD)(ns / 1000000)); return; }
+    due.QuadPart = -(ns / 100);
+    if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, INFINITE);
+}
+static void cap_relax(void) { YieldProcessor(); }
+#else
+#include <time.h>
+static int64_t cap_now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+static void cap_sleep_ns(int64_t ns)
+{
+    struct timespec t = { (time_t)(ns / 1000000000), (long)(ns % 1000000000) };
+    nanosleep(&t, NULL);
+}
+static void cap_relax(void) {}
+#endif
+static int64_t cap_period_ns = -1, cap_next_ns;
+static unsigned long long cap_frames, cap_late, cap_wait_ns, cap_report_ns;
+static void frame_cap_tick(void)
+{
+    int64_t now;
+    if (cap_period_ns < 0) {
+        const char *v = getenv("PUNISHER_FRAME_CAP");
+        int fps = v ? atoi(v) : 0;
+        cap_period_ns = fps >= 10 && fps <= 1000 ? 1000000000 / fps : 0;
+        if (cap_period_ns) fprintf(stderr, "[FRAME CAP] %d fps\n", fps);
+    }
+    if (!cap_period_ns) return;
+    now = cap_now_ns();
+    if (!cap_next_ns) { cap_next_ns = now + cap_period_ns; cap_report_ns = (unsigned long long)now; return; }
+    cap_frames++;
+    if (now < cap_next_ns) {
+        int64_t start = now;
+        if (cap_next_ns - now > 1500000) cap_sleep_ns(cap_next_ns - now - 700000);
+        while ((now = cap_now_ns()) < cap_next_ns) cap_relax();
+        cap_wait_ns += (unsigned long long)(now - start);
+        cap_next_ns += cap_period_ns;
+    } else {
+        cap_late++;
+        cap_next_ns = now + cap_period_ns;
+    }
+    if ((unsigned long long)now - cap_report_ns > 5000000000ull) {
+        fprintf(stderr, "[FRAME CAP] frames=%llu late=%llu waited_ms=%.0f\n", cap_frames, cap_late, cap_wait_ns / 1e6);
+        cap_report_ns = (unsigned long long)now;
+    }
+}
+
 void sub_00194970_enter(void)
 {
     uint32_t saved[10];
     int menu;
+    frame_cap_tick();
     if (unlock_all_state < 0) {
         const char *v = getenv("PUNISHER_TEST_UNLOCK_ALL");
         unlock_all_state = v && *v && strlen(v) < sizeof unlock_all_trigger;
