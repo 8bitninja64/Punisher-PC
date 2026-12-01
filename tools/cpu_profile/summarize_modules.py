@@ -7,7 +7,8 @@ with llvm-symbolizer and the module's PDB, so a game-module build profiles too.
     python tools/cpu_profile/summarize_modules.py CAPTURE.json [--top 30]
 
 Prints self time (leaf function) and inclusive time (function anywhere on the stack), as a
-share of samples, plus the share by module.
+share of samples, plus the share by module. --callers attributes samples whose leaf is in a
+system DLL to the nearest caller in our own modules (punisher_*), e.g. what calls memcpy.
 """
 import argparse
 import json
@@ -36,6 +37,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('capture', type=Path)
     ap.add_argument('--top', type=int, default=30)
+    ap.add_argument('--callers', action='store_true', help='attribute system-DLL leaves to our nearest caller')
     a = ap.parse_args()
     cap = json.loads(a.capture.read_text(encoding='utf-8'))
     modules = sorted(((m['base'], m['size'], m['path']) for m in cap['modules']), key=lambda m: m[0])
@@ -61,7 +63,7 @@ def main():
             return '<unknown>'
         return f'{Path(path).name}!{names[path].get(off, "?")}'
 
-    self_count, incl_count, mod_count = Counter(), Counter(), Counter()
+    self_count, incl_count, mod_count, ours = Counter(), Counter(), Counter(), Counter()
     for s in samples:
         if not s['pc']:
             continue
@@ -70,6 +72,9 @@ def main():
         mod_count[frames[0].split('!')[0]] += 1
         for f in set(frames):
             incl_count[f] += 1
+        if not frames[0].startswith('punisher_'):
+            caller = next((f for f in frames if f.startswith('punisher_')), '<none>')
+            ours[f"{frames[0].split('!')[0]} <- {caller}"] += 1
     n = sum(1 for s in samples if s['pc'])
     print(f'{a.capture.name}: {n} samples, thread {cap.get("thread_id")}')
     print('-- by module (self) --')
@@ -78,6 +83,10 @@ def main():
     print('-- self --')
     for f, c in self_count.most_common(a.top):
         print(f'{100 * c / n:5.1f}%  {f}')
+    if a.callers:
+        print('-- system-DLL leaves by nearest own caller --')
+        for f, c in ours.most_common(a.top):
+            print(f'{100 * c / n:5.1f}%  {f}')
     print('-- inclusive --')
     for f, c in incl_count.most_common(a.top):
         print(f'{100 * c / n:5.1f}%  {f}')

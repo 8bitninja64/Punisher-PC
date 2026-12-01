@@ -117,8 +117,10 @@ p95 is still 17-20 ms in every mission, so the frame time is not locked yet.
 ## Next steps, in order
 
 1. ~~Fix the worker's deadlock~~ and ~~gate it~~ (done, above).
-2. **A static-pushbuffer decode cache.** About 44% of walk time is spent in 37 prerecorded
-   blocks that the game replays every frame. It needs a verify mode and a pre-declared gate.
+2. ~~A static-pushbuffer decode cache~~: built as the fixed vertex cache (docs/VERTEX_CACHE.md).
+   Exact (verify mode: 0 mismatches over 2.6M hits), but gate fvc_ab_01 FAILED (median 0.986;
+   Funeral Home 0.939, Lucky's Bar 0.967, Chop Shop and Grand Nixon flat). Opt-in only.
+   Next on this line: GPU-resident cached geometry, so a hit skips the renderer's copy and upload.
 3. **GPU-side fixed-function preparation**, so the GPU does fetch and skinning (up to about
    19% of the decode thread). This is a renderer and framework change with exactness tests.
 4. **Fewer worker sync waits.** Grand Nixon has about 280k `unstable` waits per run.

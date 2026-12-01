@@ -1,0 +1,194 @@
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3768,6 +3768,120 @@
+     if (s_fixed_no_lights < 0) { const char *v = getenv("RECOMP_FIXED_NO_LIGHTS"); s_fixed_no_lights = v && v[0] == '1'; }
+     return s_fixed_no_lights;
+ }
++/* PUNISHER_FIXED_VERTEX_CACHE=1: the content-only part of a fixed batch --
++ * de-duplicated vertices, fetched attributes, finite checks and the triangle
++ * list -- reused when a later batch has the same layout, index list and vertex
++ * bytes. Static pushbuffer blocks redraw the same meshes with new matrices, so
++ * most fixed batches repeat exactly. A hit is proven, not guessed: the index
++ * list, the attribute layout and every guest byte range the fetch reads are
++ * compared with memcmp against copies taken when the entry was built. Skinning,
++ * the projection w and their checks depend on the matrices and run on every
++ * batch as before. PUNISHER_FIXED_VERTEX_CACHE_VERIFY=1 also runs the full
++ * path on every hit and stops on any difference. */
++typedef struct { uint64_t at; uint32_t bytes, blob; } FvcRange;
++typedef struct FvcEntry {
++    uint64_t hash; size_t total;
++    uint32_t n, prim, vertices, count, ranges, imm1, mismatches, cooldown;
++    VertexAttr attr[NV_VERTEX_ATTRS]; float imm1v[4];
++    uint32_t *idx, *triangles; float (*inputs)[9][4], (*positions)[4];
++    FvcRange range[8]; uint8_t *blob;
++} FvcEntry;
++#define FVC_SLOTS 8192u
++static FvcEntry *s_fvc[FVC_SLOTS];
++static int s_fvc_on=-1, s_fvc_verify;
++static size_t s_fvc_bytes, s_fvc_budget;
++static unsigned long long s_fvc_hits, s_fvc_misses, s_fvc_builds, s_fvc_stale, s_fvc_flushes, s_fvc_verified, s_fvc_last;
++static int fvc_enabled(void) {
++    if(s_fvc_on<0){const char *v=getenv("PUNISHER_FIXED_VERTEX_CACHE"),*c=getenv("PUNISHER_FIXED_VERTEX_CACHE_VERIFY"),*b=getenv("PUNISHER_FIXED_VERTEX_CACHE_MB");
++        s_fvc_verify=c&&c[0]=='1';s_fvc_on=(v&&v[0]=='1')||s_fvc_verify;
++        s_fvc_budget=(size_t)(b&&atoi(b)>0?atoi(b):256)<<20;
++        fprintf(stderr,"[FIXED VERTEX CACHE] enabled=%d verify=%d budget=%zuMB\n",s_fvc_on,s_fvc_verify,s_fvc_budget>>20);}
++    return s_fvc_on;
++}
++static uint64_t fvc_mix(uint64_t h,uint64_t v){h^=v;h*=0x9E3779B97F4A7C15ull;return h^(h>>32);}
++static uint64_t fvc_key(uint32_t n) {
++    uint64_t h=fvc_mix(0x6A09E667F3BCC909ull,((uint64_t)s_gpu.prim<<32)|n);
++    const uint32_t *a=(const uint32_t *)s_gpu.attr;
++    for(unsigned i=0;i<NV_VERTEX_ATTRS*4;i+=2)h=fvc_mix(h,((uint64_t)a[i]<<32)|a[i+1]);
++    uint32_t i=0;for(;i+1<n;i+=2)h=fvc_mix(h,((uint64_t)s_gpu.idx[i]<<32)|s_gpu.idx[i+1]);
++    if(i<n)h=fvc_mix(h,s_gpu.idx[i]);
++    return h;
++}
++static void fvc_free(FvcEntry *e){if(!e)return;s_fvc_bytes-=e->total;free(e->idx);free(e->triangles);free(e->inputs);free(e->positions);free(e->blob);free(e);}
++/* The candidate for this batch, proven equal in every input; NULL otherwise. */
++static FvcEntry *fvc_lookup(uint64_t hash,uint32_t n) {
++    FvcEntry *e=s_fvc[hash&(FVC_SLOTS-1u)];
++    const uint8_t *mem=(const uint8_t *)xbox_GetMemoryOffset();
++    if(!e||e->hash!=hash||e->n!=n||e->prim!=s_gpu.prim||s_gpu.inline_active)return NULL;
++    if(memcmp(e->attr,s_gpu.attr,sizeof e->attr)||memcmp(e->idx,s_gpu.idx,(size_t)n*4u))return NULL;
++    if(e->imm1&&memcmp(e->imm1v,s_gpu.imm_attr[1],16))return NULL;
++    if(e->cooldown){--e->cooldown;return NULL;}
++    for(uint32_t r=0;r<e->ranges;++r)
++        if(memcmp(e->blob+e->range[r].blob,mem+e->range[r].at,e->range[r].bytes)){
++            ++s_fvc_stale;if(++e->mismatches>=3)e->cooldown=64; /* a dynamic buffer: stop copying it every draw */
++            return NULL;}
++    e->mismatches=0;
++    return e;
++}
++/* Guest byte ranges the fetch reads for these vertices: one per attribute
++ * reader, merged when they overlap. 0 when not cacheable; all ones when the
++ * batch reads no guest memory at all. */
++static uint32_t fvc_ranges(const AttrReader *readers,unsigned reader_count,uint32_t lo,uint32_t hi,FvcRange *out) {
++    uint32_t count=0;
++    for(unsigned k=0;k<reader_count;++k){const AttrReader *r=&readers[k];
++        if(r->kind==READER_INLINE)return 0;
++        if(r->kind!=READER_GUEST)continue;
++        uint64_t at=r->offset+(uint64_t)lo*r->stride,bytes=(uint64_t)(hi-lo)*r->stride+r->bytes;
++        if(bytes>(1u<<22)||!guest_span_ok(at,(uint32_t)bytes))return 0;
++        uint32_t j=0;
++        for(;j<count;++j)if(at<=out[j].at+out[j].bytes&&out[j].at<=at+bytes){
++            uint64_t a=at<out[j].at?at:out[j].at,e=at+bytes>out[j].at+out[j].bytes?at+bytes:out[j].at+out[j].bytes;
++            out[j].at=a;out[j].bytes=(uint32_t)(e-a);break;}
++        if(j==count){if(count==8)return 0;out[count].at=at;out[count].bytes=(uint32_t)bytes;++count;}
++    }
++    return count?count:0xFFFFFFFFu;
++}
++static void fvc_store(uint64_t hash,uint32_t n,uint32_t vertices,uint32_t count,const uint32_t *triangles,
++                      const float (*inputs)[9][4],const float (*positions)[4],const FvcRange *ranges,uint32_t range_count) {
++    const uint8_t *mem=(const uint8_t *)xbox_GetMemoryOffset();
++    FvcEntry **slot=&s_fvc[hash&(FVC_SLOTS-1u)],*e;
++    size_t blob=0,total;
++    if(range_count==0xFFFFFFFFu)range_count=0;
++    for(uint32_t r=0;r<range_count;++r)blob+=ranges[r].bytes;
++    total=sizeof *e+(size_t)n*4u+(size_t)count*4u+(size_t)vertices*(144u+16u)+blob;
++    if(s_fvc_bytes+total>s_fvc_budget){ /* over budget: start again (rare; reported) */
++        for(unsigned i=0;i<FVC_SLOTS;++i){fvc_free(s_fvc[i]);s_fvc[i]=NULL;}++s_fvc_flushes;}
++    fvc_free(*slot);*slot=NULL;
++    if(!(e=calloc(1,sizeof *e)))return;
++    e->idx=malloc((size_t)n*4u);e->triangles=malloc((size_t)count*4u);
++    e->inputs=malloc((size_t)vertices*144u);e->positions=malloc((size_t)vertices*16u);e->blob=blob?malloc(blob):NULL;
++    if(!e->idx||!e->triangles||!e->inputs||!e->positions||(blob&&!e->blob)){fvc_free(e);return;}
++    e->hash=hash;e->n=n;e->prim=s_gpu.prim;e->vertices=vertices;e->count=count;e->total=total;
++    memcpy(e->attr,s_gpu.attr,sizeof e->attr);e->imm1=!s_gpu.attr[1].size;memcpy(e->imm1v,s_gpu.imm_attr[1],16);
++    memcpy(e->idx,s_gpu.idx,(size_t)n*4u);memcpy(e->triangles,triangles,(size_t)count*4u);
++    memcpy(e->inputs,inputs,(size_t)vertices*144u);memcpy(e->positions,positions,(size_t)vertices*16u);
++    for(uint32_t r=0,at=0;r<range_count;++r){e->range[r]=ranges[r];e->range[r].blob=at;
++        memcpy(e->blob+at,mem+ranges[r].at,ranges[r].bytes);at+=ranges[r].bytes;}
++    e->ranges=range_count;
++    s_fvc_bytes+=total;*slot=e;++s_fvc_builds;
++}
++/* The matrix-dependent part, on the entry's own inputs: same order and checks
++ * as the full loop. -1 continue, 0/1 the full loop's return value. */
++static int fvc_prepare(FvcEntry *e,unsigned mode) {
++    for(uint32_t vertex=0;vertex<e->vertices;++vertex){float (*v)[4]=e->inputs[vertex];
++        if(!nv2a_fixed_prepare(mode,(const float *)&s_reg[0x0480/4],s_gpu.composite,e->positions[vertex],v[1],v[0],&v[2][3])){if(s_mg_flushing==1)s_mg_failed=1;return 1;}
++        if(!batch_finite(v[0],4)||!batch_finite(&v[2][3],1))return 0;
++    }
++    return -1;
++}
++static void fvc_report(void) {
++    unsigned long long now=GetTickCount64();
++    if(!s_fvc_last)s_fvc_last=now;
++    if(now-s_fvc_last<5000)return;
++    s_fvc_last=now;
++    fprintf(stderr,"[FIXED VERTEX CACHE] hits=%llu misses=%llu builds=%llu stale=%llu flushes=%llu verified=%llu bytes=%zuMB\n",
++            s_fvc_hits,s_fvc_misses,s_fvc_builds,s_fvc_stale,s_fvc_flushes,s_fvc_verified,s_fvc_bytes>>20);
++}
+ static int try_fixed_backend(void) {
+     if(fixed_epoch_mode<0){const char *option=getenv("PUNISHER_FIXED_INDEX_EPOCH");fixed_epoch_mode=option&&option[0]=='1';
+         fprintf(stderr,"[FIXED INDEX EPOCH] enabled=%d\n",fixed_epoch_mode);}
+@@ -3787,6 +3901,11 @@
+     if(n<3 || n>21844 || s_fixed_min_vertices>21844 || n/3<s_fixed_min_vertices)return 0;
+     if(!s_reg[0x0314/4] || (!s_reg[0x03bc/4] && !fixed_no_lights()) || !s_gpu.attr[2].size)return 0;
+     unsigned mode=s_reg[0x0328/4];if(mode>6)return 0;
++    FvcEntry *hit=NULL;uint64_t fvc_hash=0;int fvc=fvc_enabled()&&decode_mode()==1&&s_decode_level>=2&&!s_gpu.inline_active;
++    if(fvc){fvc_hash=fvc_key(n);hit=fvc_lookup(fvc_hash,n);if(hit)++s_fvc_hits;else ++s_fvc_misses;fvc_report();}
++    float (*batch_inputs)[9][4]=NULL;const uint32_t *batch_triangles_out=triangles;
++    if(hit&&!s_fvc_verify)vertices=hit->vertices;
++    else{
+     if(fixed_epoch_mode){
+         if(++epoch==0){memset(tags,0,sizeof tags);epoch=1;}
+     }else memset(cache_slot,0xFF,sizeof local_slot);
+@@ -3796,6 +3915,7 @@
+         cache_index[hash]=index;cache_slot[hash]=vertices;vertex_indices[vertices]=index;stream[i]=vertices++;
+     }
+     if(vertices<s_fixed_min_vertices)return 0;
++    }
+     if(!fixed_state_cache_enabled){
+     nv2a_fixed_state(constants,s_reg,s_gpu.composite,nv2a_vsh_constant(59),s_gpu.aa_sx,s_gpu.aa_sy,ffp_flip_normals());
+     for(unsigned row=0;row<NV2A_FIXED_CONSTANTS;++row)if(row!=6)
+@@ -3814,6 +3934,10 @@
+         if(!state_valid)return 0;memcpy(constants,state_cache,sizeof state_cache);
+     }
+     if(!inputs)inputs=malloc(21844u*sizeof *inputs);if(!inputs)return 0;
++    static float (*positions)[4];if(fvc&&!positions&&!(positions=malloc(21844u*sizeof *positions)))return 0;
++    if(hit&&!s_fvc_verify){int r=fvc_prepare(hit,mode);if(r>=0)return r;
++        batch_inputs=hit->inputs;batch_triangles_out=hit->triangles;count=hit->count;goto fvc_submit;}
++    {int outcome=-1;uint32_t lo=UINT32_MAX,hi=0;
+     /* Attribute selection is immutable within a batch; the fast form hoists it. */
+     const int fast_attrs=decode_mode()!=0;
+     const VertexAttr *hoisted_color=fast_attrs?color_attr():NULL,*hoisted_texcoord=fast_attrs?texcoord_attr():NULL;
+@@ -3825,20 +3949,34 @@
+             for(unsigned st=1;st<4;++st)reader_init(&readers[4+st],&s_gpu.attr[9+st]);}
+         if(s_decode_mode==2&&(color!=color_attr()||texcoord!=texcoord_attr()))decode_mismatch("attribute selection");
+         float (*v)[4]=inputs[vertex];float position[4];uint32_t flags=1;
+-        if(!batch_fetch(&readers[0],&s_gpu.attr[0],index,position)){if(s_mg_flushing==1)s_mg_failed=1;return 1;} /* entire batch rejected */
++        if(!batch_fetch(&readers[0],&s_gpu.attr[0],index,position)){if(s_mg_flushing==1)s_mg_failed=1;outcome=1;break;} /* entire batch rejected */
+         if(s_gpu.attr[1].size)batch_fetch(&readers[1],&s_gpu.attr[1],index,v[1]);else memcpy(v[1],s_gpu.imm_attr[1],16);
+         if(batch_fetch(&readers[2],&s_gpu.attr[2],index,v[2]))flags|=4;
+         if(batch_fetch(&readers[3],color,index,v[3]))flags|=8;
+         batch_fetch(&readers[4],texcoord,index,v[4]);
+         for(unsigned st=1;st<4;++st)batch_fetch(&readers[4+st],&s_gpu.attr[9+st],index,v[4+st]);
+-        if(!batch_finite(position,4)||!batch_finite(v[1],28))return 0; /* lanes 1..7 */
+-        if(!nv2a_fixed_prepare(mode,(const float *)&s_reg[0x0480/4],s_gpu.composite,position,v[1],v[0],&v[2][3])){if(s_mg_flushing==1)s_mg_failed=1;return 1;}
+-        if(!batch_finite(v[0],4)||!batch_finite(&v[2][3],1))return 0;
++        if(!batch_finite(position,4)||!batch_finite(v[1],28)){outcome=0;break;} /* lanes 1..7 */
++        if(fvc){memcpy(positions[vertex],position,16);if(index<lo)lo=index;if(index>hi)hi=index;}
++        if(!nv2a_fixed_prepare(mode,(const float *)&s_reg[0x0480/4],s_gpu.composite,position,v[1],v[0],&v[2][3])){if(s_mg_flushing==1)s_mg_failed=1;outcome=1;break;}
++        if(!batch_finite(v[0],4)||!batch_finite(&v[2][3],1)){outcome=0;break;}
+         memset(v[8],0,16);memcpy(v[8],&flags,4);
+     }
++    if(hit){ /* verify mode: the cached form must give the same outcome and inputs */
++        int expect=fvc_prepare(hit,mode);
++        if(expect!=outcome)decode_mismatch("fixed vertex cache outcome");
++        if(outcome<0&&(hit->vertices!=vertices||memcmp(hit->inputs,inputs,(size_t)vertices*144u)))decode_mismatch("fixed vertex cache inputs");
++    }
++    if(outcome>=0)return outcome;
+     count=batch_triangles(stream,n,triangles);
++    if(hit){if(hit->count!=count||memcmp(hit->triangles,triangles,(size_t)count*4u))decode_mismatch("fixed vertex cache triangles");++s_fvc_verified;}
++    else if(fvc&&vertices){FvcRange ranges[8];
++        uint32_t range_count=fvc_ranges(readers,8,lo,hi,ranges);
++        if(range_count)fvc_store(fvc_hash,n,vertices,count,triangles,(const float (*)[9][4])inputs,(const float (*)[4])positions,ranges,range_count);}
++    batch_inputs=inputs;batch_triangles_out=triangles;
++    }
++fvc_submit:
+     memset(&raw,0,sizeof raw);raw.constants=(const float (*)[4])constants;
+-    raw.inputs=(const float (*)[9][4])inputs;raw.count=count;raw.indices=triangles;raw.vertex_count=vertices;
++    raw.inputs=(const float (*)[9][4])batch_inputs;raw.count=count;raw.indices=batch_triangles_out;raw.vertex_count=vertices;
+     raw.scale[0]=raw.scale[1]=1;raw.scale[2]=constants[4][2];
+     if(near_clip_enabled<0){const char *option=getenv("RECOMP_CLIP_NEAR_Z");near_clip_enabled=!(option&&option[0]=='0');}
+     raw.scale[3]=(float)near_clip_enabled;raw.legacy[0]=raw.legacy[1]=1;

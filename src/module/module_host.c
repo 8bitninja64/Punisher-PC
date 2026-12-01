@@ -170,8 +170,26 @@ static void thread_dump_once(void)
     for (long i = 0; i < n; i++) {
         uint32_t esp = *(volatile uint32_t *)s_bound[i].table[RECOMP_REG_g_esp];
         fprintf(stderr, "[THREADS] tid=%lu esp=%08X:", s_bound[i].tid, (unsigned)esp);
-        for (uint32_t k = 0, shown = 0; mem && esp && k < 1024 && shown < 24; k++) {
-            uint32_t v = *(const volatile uint32_t *)(mem + esp + k * 4);
+        /* Only a stack inside guest RAM (64 MB): an exited or never-run thread's
+         * table can hold any value, and reading it faulted (fvv3_04). */
+        if (esp >= 0x04000000u - 4096u) { fputs(" (outside guest RAM)\n", stderr); continue; }
+        /* Copy the stack window without touching it directly: guest pages can be
+         * protected for deferred readback, and a fault here would run the renderer's
+         * handler on this thread (the dump went silent after one pass). */
+        static uint32_t window[1024];
+        uint32_t words = 0;
+        if (mem && esp) {
+#if defined(_WIN32)
+            SIZE_T got = 0;
+            for (uint32_t bytes = sizeof window; bytes >= 64 && !got; bytes /= 2)
+                if (!ReadProcessMemory(GetCurrentProcess(), mem + esp, window, bytes, &got)) got = 0;
+            words = (uint32_t)(got / 4);
+#else
+            memcpy(window, mem + esp, sizeof window); words = 1024;
+#endif
+        }
+        for (uint32_t k = 0, shown = 0; k < words && shown < 24; k++) {
+            uint32_t v = window[k];
             if (v >= g_xbox_code_lo && v < g_xbox_code_hi) { fprintf(stderr, " %08X", (unsigned)v); shown++; }
         }
         fputc('\n', stderr);
